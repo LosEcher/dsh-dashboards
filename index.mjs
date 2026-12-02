@@ -35,7 +35,7 @@ import { parseLoadavg, parseVmStat, parseIostatCpu, parseDf, parseNetstatIb, par
 import { makePoller, startPoller, touchActivity, sleep } from './lib/poller.mjs'
 // writeJsonAtomic: 2026-12-02 补。saveAggregates / history 裁剪都调它，但一直没 import
 // 抛 ReferenceError，被两处 try/catch 吞掉 => history-min/hour 自 9-19 起从未写成功。
-import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory, writeJsonAtomic } from './lib/safety.mjs'
+import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory, writeJsonAtomic, SNAPSHOT_VERSION } from './lib/safety.mjs'
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
 import { buildSchedulerSurfaces } from './lib/scheduler-surfaces.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
@@ -2772,6 +2772,10 @@ function collectSchedulerSurfaces() {
 /** ── 设备心跳（fleet）：读各机推送/汇总到 storages/dashboards/<host>/samples/ 的样本 ──
  * 采集端是各机的廉价脚本（sysctl/vm_stat/CIM，60s 一条）；本插件只读文件、不做网络。
  * 目录按 host 分列，天然支持「一台机一个列」。 */
+const fleetSnapshot = () => ({ v: SNAPSHOT_VERSION, ts: isoNow(), attemptedAt: isoNow(), dataTs: isoNow(), data: collectFleetHosts(), error: null, stale: false })
+// 让 snapshot 聚合器能像 poller 一样取它（get + snapshot 两个方法就够）
+const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSnapshot() }
+
 function collectFleetHosts() {
   const root = join(HOME, 'storages/dashboards')
   let names = []
@@ -2821,7 +2825,7 @@ function collectFleetHosts() {
     '/dashboards/superagent': superagent,
     '/dashboards/net/trend': netTrend,
     '/dashboards/macos': macos,
-    '/dashboards/fleet': () => ({ v: SNAPSHOT_VERSION, ts: isoNow(), attemptedAt: isoNow(), dataTs: isoNow(), data: collectFleetHosts(), error: null, stale: false }),
+    '/dashboards/fleet': fleetAdapter,
     '/dashboards/macos/history': historyPoller,
     '/dashboards/macos/insights': insightsPoller,
     '/dashboards/probe': probe,
@@ -3083,6 +3087,7 @@ function collectFleetHosts() {
         if (method === 'GET' && path === '/dashboards/superagent') { sendJson(res, 200, await superagent.get()); return }
         if (method === 'GET' && path === '/dashboards/scheduler') { sendJson(res, 200, await schedulerSurfaces.get()); return }
         if (method === 'GET' && path === '/dashboards/net/trend') { sendJson(res, 200, await netTrend.get()); return }
+        if (method === 'GET' && path === '/dashboards/fleet') { sendJson(res, 200, await fleetAdapter.get()); return }
         if (method === 'GET' && path === '/dashboards/macos') { const s = await macos.get(); if (cfg.macos.enabled && !s.data) await macos.refresh(); sendJson(res, 200, s); return }
         if (method === 'GET' && path === '/dashboards/macos/history') {
           // 统一走 historyPoller（含 gap 填充 + sampleMs/window 元信息，与 snapshot 聚合同构）
