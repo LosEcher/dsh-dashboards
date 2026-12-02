@@ -2772,6 +2772,104 @@ function collectSchedulerSurfaces() {
 /** ── 设备心跳（fleet）：读各机推送/汇总到 storages/dashboards/<host>/samples/ 的样本 ──
  * 采集端是各机的廉价脚本（sysctl/vm_stat/CIM，60s 一条）；本插件只读文件、不做网络。
  * 目录按 host 分列，天然支持「一台机一个列」。 */
+/** ── fleet 告警判定（第一阶段：只记录，不通知）────────────────────────
+ * 判定是幂等的：每次从最近若干条样本重新算「末尾连续越线几个」，
+ * 不依赖增量状态，所以恢复一定跟得上（不会卡在 critical）。
+ * 阈值取需求文档 4 节的默认值；两周后按真实样本校准。
+ * 只把「状态发生变化」写进 alerts.jsonl，不重复写同一状态。
+ */
+const ALERT_THRESHOLDS = {
+  cpuUsedPct: { warn: 80, crit: 95 },
+  memUsedPct: { warn: 85, crit: 95 },
+  diskUsedPct: { warn: 88, crit: 93 },
+}
+const ALERT_RUN = 3
+const ALERT_STALE_MS = 10 * 60_000
+
+function trailingRun(rows, key, threshold) {
+  let n = 0
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const v = rows[i][key]
+    if (typeof v !== 'number') break
+    if (v >= threshold) n += 1
+    else break
+  }
+  return n
+}
+
+function trailingRunBelow(rows, key, threshold) {
+  let n = 0
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const v = rows[i][key]
+    if (typeof v !== 'number') break
+    if (v < threshold) n += 1
+    else break
+  }
+  return n
+}
+
+function evalHostAlerts(hostDir, rows, nowMs, prevStates = null) {
+  const result = {}
+  const last = rows[rows.length - 1]
+  const ageMs = last ? nowMs - new Date(last.ts).getTime() : Infinity
+  for (const [key, th] of Object.entries(ALERT_THRESHOLDS)) {
+    if (!rows.length) { result[key] = { state: 'unknown', run: 0 } }
+    else if (ageMs > ALERT_STALE_MS) { result[key] = { state: 'unknown', run: 0 } }
+    else {
+      const critRun = trailingRun(rows, key, th.crit)
+      const warnRun = trailingRun(rows, key, th.warn)
+      // 回落到 ok 需要连续 2 个样本低于 warn 线（滞回），避免在阈值附近来回抖。
+      const okRun = trailingRunBelow(rows, key, th.warn)
+      const prevState = prevStates?.[key]?.state ?? null
+      let state
+      if (critRun >= ALERT_RUN) state = 'critical'
+      else if (warnRun >= ALERT_RUN) state = 'warn'
+      else if (okRun >= 2 || prevState === null) state = 'ok'
+      else state = prevState
+      result[key] = { state, run: Math.max(critRun, warnRun), okRun, value: rows[rows.length - 1][key] ?? null }
+    }
+  }
+  return { states: result, ageSec: Number.isFinite(ageMs) ? Math.round(ageMs / 1000) : null }
+}
+
+function collectFleetAlerts() {
+  const root = join(HOME, 'storages/dashboards')
+  const alertsFile = join(root, 'alerts.jsonl')
+  const nowMs = Date.now()
+  let names = []
+  try { names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) } catch { return { hosts: {}, alerts: [] } }
+  const d = new Date()
+  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+  const hosts = {}
+  for (const name of names) {
+    const dir = join(root, name)
+    const file = join(dir, 'samples', `${day}.jsonl`)
+    let rows = []
+    try {
+      rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-12).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    } catch { rows = [] }
+    if (!rows.length) continue
+    const stateFile = join(dir, 'alert-state.json')
+    let prev = {}
+    try { prev = JSON.parse(readFileSync(stateFile, 'utf8')) } catch { prev = {} }
+    const evaluated = evalHostAlerts(dir, rows, nowMs, prev.states ?? null)
+    const changes = []
+    for (const [key, cur] of Object.entries(evaluated.states)) {
+      const before = prev.states?.[key]?.state ?? null
+      if (before !== cur.state) changes.push({ metric: key, from: before, to: cur.state, value: cur.value ?? null })
+    }
+    const lastRow = rows[rows.length - 1]
+    const resume = lastRow?.kind === 'resume' ? { gapSec: lastRow.gapSec ?? null } : null
+    if (changes.length || resume) {
+      const payload = { ts: new Date(nowMs).toISOString(), host: name, changes, resume, ageSec: evaluated.ageSec }
+      try { appendFileSync(alertsFile, JSON.stringify(payload) + '\n') } catch { /* 落盘失败不阻塞判定 */ }
+    }
+    try { writeJsonAtomic(stateFile, JSON.stringify({ ts: new Date(nowMs).toISOString(), states: evaluated.states }, null, 2)) } catch { /* 状态写失败下一步重建 */ }
+    hosts[name] = { states: evaluated.states, ageSec: evaluated.ageSec }
+  }
+  return { hosts }
+}
+
 const fleetSnapshot = () => ({ v: SNAPSHOT_VERSION, ts: isoNow(), attemptedAt: isoNow(), dataTs: isoNow(), data: collectFleetHosts(), error: null, stale: false })
 // 让 snapshot 聚合器能像 poller 一样取它（get + snapshot 两个方法就够）
 const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSnapshot() }
@@ -2856,6 +2954,13 @@ function collectFleetHosts() {
     '/dashboards/health': healthPanel,
     '/dashboards/scheduler': schedulerSurfaces,
   }
+
+  // 告警判定第一阶段：每 60 秒跑一次，只写 alerts.jsonl 与 alert-state.json，不通知。
+  // 判定是幂等的（从最近样本重算），所以主机恢复后一定跟得上。
+  const fleetAlertTimer = setInterval(() => {
+    try { collectFleetAlerts() } catch { /* 判定失败不影响看板 */ }
+  }, 60_000)
+  fleetAlertTimer.unref?.()
 
   const timers = [
     startPoller(schedulerSurfaces, 60000),
@@ -3102,6 +3207,7 @@ function collectFleetHosts() {
         if (method === 'GET' && path === '/dashboards/scheduler') { sendJson(res, 200, await schedulerSurfaces.get()); return }
         if (method === 'GET' && path === '/dashboards/net/trend') { sendJson(res, 200, await netTrend.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet') { sendJson(res, 200, await fleetAdapter.get()); return }
+        if (method === 'GET' && path === '/dashboards/fleet/alerts') { sendJson(res, 200, { v: SNAPSHOT_VERSION, ts: isoNow(), data: collectFleetAlerts() }); return }
         if (method === 'GET' && path === '/dashboards/macos') { const s = await macos.get(); if (cfg.macos.enabled && !s.data) await macos.refresh(); sendJson(res, 200, s); return }
         if (method === 'GET' && path === '/dashboards/macos/history') {
           // 统一走 historyPoller（含 gap 填充 + sampleMs/window 元信息，与 snapshot 聚合同构）
