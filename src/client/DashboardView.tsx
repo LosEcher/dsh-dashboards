@@ -51,7 +51,7 @@ export interface WidgetConfig {
   id: string
   // 与 host 侧 DEFAULT_WIDGETS 的 type 词表对齐（少一个成员，类型就名不副实；
   // esbuild 不查类型，所以这行只能靠人维持——2026-11-19 补齐 quota/usage/reconcile）。
-  type: 'stat' | 'matrix' | 'chart' | 'list' | 'feed' | 'surge' | 'packy' | 'tasks' | 'disk' | 'host'
+  type: 'stat' | 'matrix' | 'chart' | 'list' | 'feed' | 'surge' | 'packy' | 'tasks' | 'disk' | 'host' | 'fleet'
     | 'quota' | 'usage' | 'reconcile'
   endpoint: string
   title: string
@@ -1050,6 +1050,39 @@ interface ListRow {
   status?: string; latency?: number; uptime?: number; active?: boolean
 }
 
+
+/** 设备心跳（fleet）：各机廉价探针的最近一次样本，按 host 一行。 */
+function FleetTable({ data }: { data: unknown }) {
+  const d = data as { hosts?: Array<{ host: string; label?: string; platform?: string | null; ageSec?: number | null; load1?: number | null; cpuUsedPct?: number | null; memUsedPct?: number | null; diskUsedPct?: number | null }> } | null
+  const hosts = d?.hosts ?? []
+  if (!hosts.length) return <p className={css.muted}>还没有设备心跳</p>
+  return (
+    <table className={css.table}>
+      <thead>
+        <tr><th>设备</th><th>心跳</th><th className={css.num}>负载</th><th className={css.num}>CPU</th><th className={css.num}>内存</th><th className={css.num}>磁盘</th></tr>
+      </thead>
+      <tbody>
+        {hosts.map((h) => {
+          const age = h.ageSec ?? null
+          const state = age == null ? 'warning' : age <= 180 ? 'done' : age <= 600 ? 'warning' : 'error'
+          const ageText = age == null ? '—' : age < 60 ? `${age}s` : `${Math.round(age / 60)}m`
+          const pct = (v?: number | null) => (v == null ? '—' : `${Math.round(Number(v))}%`)
+          return (
+            <tr key={h.host}>
+              <td><span className={css.rowDot}><StateDot state={state} size={8} /></span>{h.label ?? h.host}</td>
+              <td>{ageText}</td>
+              <td className={css.num}>{h.load1 == null ? '—' : Number(h.load1).toFixed(1)}</td>
+              <td className={css.num}>{pct(h.cpuUsedPct)}</td>
+              <td className={css.num}>{pct(h.memUsedPct)}</td>
+              <td className={css.num}>{pct(h.diskUsedPct)}</td>
+            </tr>
+          )
+        })}
+      </tbody>
+    </table>
+  )
+}
+
 function ListCard({ data }: { data: unknown }) {
   if (data == null || typeof data !== 'object') {
     return <p className={css.muted}>—</p>
@@ -1418,6 +1451,8 @@ function WidgetCard({ widget, snap, t, editing, removing, onRemove }: {
           <StatCard data={d} t={t} />
         ) : widget.type === 'matrix' ? (
           <NodeMatrix data={d} t={t} />
+        ) : widget.type === 'fleet' ? (
+          <FleetTable data={d} />
         ) : widget.type === 'chart' ? (
           <TrendChart data={d} t={t} />
         ) : widget.type === 'list' ? (

@@ -286,6 +286,7 @@ const DEFAULT_WIDGETS = [
   { id: 'los-tasks', type: 'tasks', endpoint: '/dashboards/los/tasks', title: '任务队列', refreshMs: 30000 },
   { id: 'los-latency', type: 'chart', endpoint: '/dashboards/los/trends', title: 'provider 延迟', refreshMs: 300000 },
   { id: 'mbp-load', type: 'chart', endpoint: '/dashboards/macos/history', title: '本机负载', refreshMs: 30000 },
+  { id: 'fleet-hosts', type: 'fleet', endpoint: '/dashboards/fleet', title: '设备心跳', refreshMs: 60000 },
   { id: 'mbp-mem', type: 'stat', endpoint: '/dashboards/macos', title: '本机内存', refreshMs: 30000 },
   // 磁盘（2026-10-22）：三口径卡片——硬可用 / 可清除 / 有效可用，数据来自 readDiskSnapshot()
   // （与告警同一份快照）。60s 节奏：磁盘是慢变量，且 probe 每次约 45ms。
@@ -2768,6 +2769,45 @@ function collectSchedulerSurfaces() {
 
   const schedulerSurfaces = makePoller({ id: 'scheduler-surfaces', collect: () => collectSchedulerSurfaces(), intervalMs: 60000, timeoutMs: 8000 })
 
+/** ── 设备心跳（fleet）：读各机推送/汇总到 storages/dashboards/<host>/samples/ 的样本 ──
+ * 采集端是各机的廉价脚本（sysctl/vm_stat/CIM，60s 一条）；本插件只读文件、不做网络。
+ * 目录按 host 分列，天然支持「一台机一个列」。 */
+function collectFleetHosts() {
+  const root = join(HOME, 'storages/dashboards')
+  let names = []
+  try {
+    names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+  } catch { return { hosts: [] } }
+  const d = new Date()
+  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+  const hosts = []
+  for (const name of names) {
+    const file = join(root, name, 'samples', `${day}.jsonl`)
+    let rows = []
+    try {
+      rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-5).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    } catch { continue }
+    if (!rows.length) continue
+    const last = rows[rows.length - 1]
+    const tsMs = new Date(last.ts).getTime()
+    hosts.push({
+      host: name,
+      label: last.host ?? name,
+      platform: last.platform ?? null,
+      ts: last.ts,
+      ageSec: Number.isFinite(tsMs) ? Math.max(0, Math.round((Date.now() - tsMs) / 1000)) : null,
+      load1: last.load1 ?? null,
+      cpuUsedPct: last.cpuUsedPct ?? null,
+      memUsedPct: last.memUsedPct ?? null,
+      diskUsedPct: last.diskUsedPct ?? null,
+      cores: last.cores ?? null,
+      samples: rows.length,
+    })
+  }
+  hosts.sort((a, b) => String(a.host).localeCompare(String(b.host)))
+  return { hosts }
+}
+
   const pollerByEndpoint = {
     '/dashboards/los/usage': losUsage,
     '/dashboards/los/trends': losTrends,
@@ -2781,6 +2821,7 @@ function collectSchedulerSurfaces() {
     '/dashboards/superagent': superagent,
     '/dashboards/net/trend': netTrend,
     '/dashboards/macos': macos,
+    '/dashboards/fleet': () => ({ v: SNAPSHOT_VERSION, ts: isoNow(), attemptedAt: isoNow(), dataTs: isoNow(), data: collectFleetHosts(), error: null, stale: false }),
     '/dashboards/macos/history': historyPoller,
     '/dashboards/macos/insights': insightsPoller,
     '/dashboards/probe': probe,
