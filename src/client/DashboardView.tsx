@@ -1053,13 +1053,13 @@ interface ListRow {
 
 /** 设备心跳（fleet）：各机廉价探针的最近一次样本，按 host 一行。 */
 function FleetTable({ data }: { data: unknown }) {
-  const d = data as { hosts?: Array<{ host: string; label?: string; platform?: string | null; ageSec?: number | null; load1?: number | null; cpuUsedPct?: number | null; memUsedPct?: number | null; diskUsedPct?: number | null; netInBps?: number | null; netOutBps?: number | null }> } | null
+  const d = data as { hosts?: Array<{ host: string; label?: string; platform?: string | null; ageSec?: number | null; load1?: number | null; cpuUsedPct?: number | null; memUsedPct?: number | null; diskUsedPct?: number | null; netInBps?: number | null; netOutBps?: number | null; delta?: { dtSec?: number | null; load1?: number | null; cpuUsedPct?: number | null; memUsedPct?: number | null } | null }> } | null
   const hosts = d?.hosts ?? []
   if (!hosts.length) return <p className={css.muted}>还没有设备心跳</p>
   return (
     <table className={css.table}>
       <thead>
-        <tr><th>设备</th><th>心跳</th><th className={css.num}>负载</th><th className={css.num}>CPU</th><th className={css.num}>内存</th><th className={css.num}>磁盘</th><th className={css.num}>入</th><th className={css.num}>出</th></tr>
+        <tr><th>设备</th><th>心跳</th><th className={css.num}>负载</th><th className={css.num}>CPU</th><th className={css.num}>内存</th><th className={css.num}>磁盘</th><th className={css.num}>入</th><th className={css.num}>出</th><th className={css.num}>ΔCPU</th></tr>
       </thead>
       <tbody>
         {hosts.map((h) => {
@@ -1067,6 +1067,14 @@ function FleetTable({ data }: { data: unknown }) {
           const state = age == null ? 'warning' : age <= 180 ? 'done' : age <= 600 ? 'warning' : 'error'
           const ageText = age == null ? '—' : age < 60 ? `${age}s` : `${Math.round(age / 60)}m`
           const pct = (v?: number | null) => (v == null ? '—' : `${Math.round(Number(v))}%`)
+          // 双采样差异：与上一条相比的变化量。没有上一条时显示 —，不猜。
+          const signed = (v?: number | null) => {
+            if (v == null) return '—'
+            const n = Number(v)
+            if (!Number.isFinite(n)) return '—'
+            if (Math.abs(n) < 0.5) return '0'
+            return `${n > 0 ? '+' : ''}${Math.round(n)}`
+          }
           const rate = (v?: number | null) => {
             if (v == null) return '—'
             const n = Number(v)
@@ -1086,6 +1094,7 @@ function FleetTable({ data }: { data: unknown }) {
               <td className={css.num}>{pct(h.diskUsedPct)}</td>
               <td className={css.num}>{rate(h.netInBps)}</td>
               <td className={css.num}>{rate(h.netOutBps)}</td>
+              <td className={css.num}>{signed(h.delta?.cpuUsedPct)}</td>
             </tr>
           )
         })}

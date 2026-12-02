@@ -2794,6 +2794,16 @@ function collectFleetHosts() {
     if (!rows.length) continue
     const last = rows[rows.length - 1]
     const tsMs = new Date(last.ts).getTime()
+    // 双采样差异（2026-12-02）：单次采样不下结论，把与上一条的差一并给出，
+    // 让「CPU 78%」能自己说明是持续高位还是刚从 20% 冲上来。
+    const prev = rows.length > 1 ? rows[rows.length - 2] : null
+    const numDiff = (a, b) => (typeof a === 'number' && typeof b === 'number') ? Math.round((a - b) * 10) / 10 : null
+    const delta = prev ? {
+      dtSec: Number.isFinite(new Date(prev.ts).getTime()) ? Math.round((tsMs - new Date(prev.ts).getTime()) / 1000) : null,
+      load1: numDiff(last.load1, prev.load1),
+      cpuUsedPct: numDiff(last.cpuUsedPct, prev.cpuUsedPct),
+      memUsedPct: numDiff(last.memUsedPct, prev.memUsedPct),
+    } : null
     hosts.push({
       host: name,
       label: last.host ?? name,
@@ -2808,6 +2818,7 @@ function collectFleetHosts() {
       netOutBps: last.netOutBps ?? null,
       loadKind: last.loadKind ?? null,
       cores: last.cores ?? null,
+      delta,
       samples: rows.length,
     })
   }
