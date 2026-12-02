@@ -1053,13 +1053,13 @@ interface ListRow {
 
 /** 设备心跳（fleet）：各机廉价探针的最近一次样本，按 host 一行。 */
 function FleetTable({ data }: { data: unknown }) {
-  const d = data as { hosts?: Array<{ host: string; label?: string; platform?: string | null; ageSec?: number | null; load1?: number | null; cpuUsedPct?: number | null; memUsedPct?: number | null; diskUsedPct?: number | null }> } | null
+  const d = data as { hosts?: Array<{ host: string; label?: string; platform?: string | null; ageSec?: number | null; load1?: number | null; cpuUsedPct?: number | null; memUsedPct?: number | null; diskUsedPct?: number | null; netInBps?: number | null; netOutBps?: number | null }> } | null
   const hosts = d?.hosts ?? []
   if (!hosts.length) return <p className={css.muted}>还没有设备心跳</p>
   return (
     <table className={css.table}>
       <thead>
-        <tr><th>设备</th><th>心跳</th><th className={css.num}>负载</th><th className={css.num}>CPU</th><th className={css.num}>内存</th><th className={css.num}>磁盘</th></tr>
+        <tr><th>设备</th><th>心跳</th><th className={css.num}>负载</th><th className={css.num}>CPU</th><th className={css.num}>内存</th><th className={css.num}>磁盘</th><th className={css.num}>入</th><th className={css.num}>出</th></tr>
       </thead>
       <tbody>
         {hosts.map((h) => {
@@ -1067,6 +1067,15 @@ function FleetTable({ data }: { data: unknown }) {
           const state = age == null ? 'warning' : age <= 180 ? 'done' : age <= 600 ? 'warning' : 'error'
           const ageText = age == null ? '—' : age < 60 ? `${age}s` : `${Math.round(age / 60)}m`
           const pct = (v?: number | null) => (v == null ? '—' : `${Math.round(Number(v))}%`)
+          const rate = (v?: number | null) => {
+            if (v == null) return '—'
+            const n = Number(v)
+            if (!Number.isFinite(n)) return '—'
+            if (n >= 1e9) return `${(n / 1e9).toFixed(1)}G/s`
+            if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M/s`
+            if (n >= 1e3) return `${Math.round(n / 1e3)}K/s`
+            return `${Math.round(n)}/s`
+          }
           return (
             <tr key={h.host}>
               <td><span className={css.rowDot}><StateDot state={state} size={8} /></span>{h.label ?? h.host}</td>
@@ -1075,6 +1084,8 @@ function FleetTable({ data }: { data: unknown }) {
               <td className={css.num}>{pct(h.cpuUsedPct)}</td>
               <td className={css.num}>{pct(h.memUsedPct)}</td>
               <td className={css.num}>{pct(h.diskUsedPct)}</td>
+              <td className={css.num}>{rate(h.netInBps)}</td>
+              <td className={css.num}>{rate(h.netOutBps)}</td>
             </tr>
           )
         })}

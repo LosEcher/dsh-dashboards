@@ -2804,6 +2804,9 @@ function collectFleetHosts() {
       cpuUsedPct: last.cpuUsedPct ?? null,
       memUsedPct: last.memUsedPct ?? null,
       diskUsedPct: last.diskUsedPct ?? null,
+      netInBps: last.netInBps ?? null,
+      netOutBps: last.netOutBps ?? null,
+      loadKind: last.loadKind ?? null,
       cores: last.cores ?? null,
       samples: rows.length,
     })
