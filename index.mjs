@@ -32,8 +32,10 @@ import { fileURLToPath } from 'node:url'
 import { createConnection } from 'node:net'
 import { createHash } from 'node:crypto'
 import { parseLoadavg, parseVmStat, parseIostatCpu, parseDf, parseNetstatIb, parsePrometheus, parseKumaMetrics, fillGapPoints, historyPointChanged, shouldRefreshSlow, bucketKey, accumulateBucket, finalizeBucket, bucketFromRow, downsampleAnchored, HISTORY_METRICS, detectSustainedGrowth, detectStepChange, detectTrendDrift, z4proToRows } from './lib/parsers.mjs'
-import { makePoller, startPoller, touchActivity, isIdle, sleep } from './lib/poller.mjs'
-import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory } from './lib/safety.mjs'
+import { makePoller, startPoller, touchActivity, sleep } from './lib/poller.mjs'
+// writeJsonAtomic: 2026-12-02 补。saveAggregates / history 裁剪都调它，但一直没 import
+// 抛 ReferenceError，被两处 try/catch 吞掉 => history-min/hour 自 9-19 起从未写成功。
+import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory, writeJsonAtomic } from './lib/safety.mjs'
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
 import { buildSchedulerSurfaces } from './lib/scheduler-surfaces.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
@@ -2399,7 +2401,11 @@ export function apply(ctx, config) {
   // 各后端轮询器（los 按子路径各自缓存；macos/probe/glances/kuma 各一）
   // 声明式 DataSource（lib/poller.mjs 基座）：统一 stale-while-revalidate /
   // 超时兜底 / stats 观测；collect 闭包捕获 cfg/tokens。
-  const losUsage = makePoller({ id: 'los-usage', collect: () => collectLosUsage(cfg, tokens), intervalMs: cfg.losPollMs })
+  // 2026-12-02：单列 20s 超时。实测 los /usage/summary 本体 0.3-0.5s（operator token
+  // 直连两次），插件内成功耗时 0.57s；三次 12s 超时（00:58 / 02:19 / 02:20）都落在
+  // 本机被 gitleaks 全历史扫描（514% CPU、load 96）抢满的窗口里，是事件循环被饿，
+  // 不是 los 慢。12s 默认值把「本机资源争抢」误报成「los-usage 超时」。
+  const losUsage = makePoller({ id: 'los-usage', collect: () => collectLosUsage(cfg, tokens), intervalMs: cfg.losPollMs, timeoutMs: 20_000 })
   const losTrends = makePoller({ id: 'los-trends', collect: () => collectLosTrends(cfg, tokens), intervalMs: Math.max(cfg.losPollMs, 120000) })
   const losMetrics = makePoller({ id: 'los-metrics', collect: () => collectLosMetrics(cfg, tokens), intervalMs: Math.max(cfg.losPollMs, 120000) })
   const losNodes = makePoller({ id: 'los-nodes', collect: () => collectLosNodes(cfg, tokens), intervalMs: Math.max(cfg.losPollMs, 90000) })
@@ -2619,8 +2625,11 @@ export function apply(ctx, config) {
       lastAggFlushAt = now
     }
   }
+  // 2026-12-02：不再用 isIdle() 提前返回。原实现让「记录」依赖「有人看看板」：
+  // 无人访问 3 分钟后 pushHistory 与 flushAggregates 一起停，min/hour 两档自 9-19 起
+  // 整段停写（history.jsonl 只在有人请求时被动补点）。快照来自缓存，
+  // 每 3s 取一次成本可忽略；写入放大由 writeGate 承担。
   const macosTimer = setInterval(() => {
-    if (isIdle()) return
     pushHistory(macos.snapshot())
     flushAggregates()
   }, 3000)
@@ -2796,7 +2805,7 @@ function collectSchedulerSurfaces() {
     startPoller(losMetrics, Math.max(cfg.losPollMs, 120000)),
     startPoller(losNodes, Math.max(cfg.losPollMs, 90000)),
     startPoller(losTasks, Math.max(cfg.losPollMs, 30000)),
-    startPoller(macos, cfg.macos.pollMs),
+    startPoller(macos, cfg.macos.pollMs, { idleIntervalMs: 60_000 }),
     startPoller(probe, cfg.probe.pollMs),
     startPoller(glances, cfg.glances.pollMs),
     startPoller(kuma, cfg.kuma.pollMs),

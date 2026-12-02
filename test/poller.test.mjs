@@ -150,6 +150,21 @@ test('活动门控: 惰性首刷 + idle 跳过周期刷新，touchActivity 后�
   }
 })
 
+test('静默档: idleIntervalMs 让 poller 在无人看时仍按低频刷新', async () => {
+  _resetActivityForTest()
+  let calls = 0
+  const p2 = makePoller({ id: 'idle-floor', collect: async () => { calls += 1; return calls }, intervalMs: 10 })
+  // idle 判定 120ms，静默档底线 30ms：测试窗口 260ms 内应至少刷两次
+  const timer = startPoller(p2, 10, { idleMs: 120, idleIntervalMs: 30 })
+  try {
+    await sleep(260)
+    assert.ok(calls >= 2, `静默档应在 idle 期间继续低频刷新（calls=${calls}）`)
+    assert.ok(calls <= 12, `静默档不应退化成全速刷新（calls=${calls}）`)
+  } finally {
+    clearInterval(timer)
+  }
+})
+
 test('活动门控: 启动即 idle，无 touch 时首个 tick 也跳过（真·零开销）', async () => {
   _resetActivityForTest() // 模拟全新进程启动（无任何活动）
   let calls = 0
