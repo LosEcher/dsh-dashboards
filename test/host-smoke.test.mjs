@@ -70,12 +70,20 @@ function makeCtx(webServer = makeWebServer()) {
   const logs = []
   const effectDisposers = []
   const disposeHandlers = []
-  return {
+  const services = new Map()
+  const ctx = {
     routes: webServer.routes,
     logs,
     webServer,
     logger: { info: (m) => logs.push(String(m)), warn: (m) => logs.push(String(m)) },
     on: (event, fn) => { if (event === 'dispose') disposeHandlers.push(fn) },
+    // P1 注册 seam：cordis 的 provide/get 最小语义（provide 返回 disposer，由 effect 收）
+    provide: (name, value) => {
+      if (services.has(name)) throw new Error(`service "${name}" already provided`)
+      services.set(name, value)
+      return () => services.delete(name)
+    },
+    get: (name) => services.get(name),
     effect: (fn) => {
       const result = fn?.()
       const dispose = typeof result === 'function' ? result : undefined
@@ -85,8 +93,10 @@ function makeCtx(webServer = makeWebServer()) {
     dispose: () => {
       for (const d of effectDisposers.splice(0).reverse()) { try { d() } catch { /* ignore */ } }
       for (const h of disposeHandlers.splice(0).reverse()) { try { h() } catch { /* ignore */ } }
+      services.clear()
     },
   }
+  return ctx
 }
 
 function fakeRes() {
@@ -366,9 +376,12 @@ test('host 冒烟：新增内置 widget 迁移进既有 store + 用户删除不�
     assert.ok(ids.indexOf('los-usage') < ids.indexOf('los-nodes'), '新内置项按声明顺序插入，不是追加到末尾')
     assert.equal(w1.json.widgets.find((x) => x.id === 'surge-ai-rep').title, 'Surge 节点信誉')
     assert.ok(ids.includes('gate-reasons'), 'v7 新增的 gate-reasons 必须出现在迁移后的清单里')
+    assert.ok(ids.includes('fleet-hardware'), 'v11 新增的 fleet-hardware 必须出现在迁移后的清单里')
+    assert.ok(ids.includes('fleet-services'), 'v11 新增的 fleet-services 必须出现在迁移后的清单里')
+    assert.ok(ids.includes('agent-inventory'), 'v11 新增的 agent-inventory 必须出现在迁移后的清单里')
 
     const disk1 = JSON.parse(readFileSync(storePath, 'utf8'))
-    assert.equal(disk1.widgetsVersion, 10, '迁移必须把版本写进信封（否则每次读都重迁）；2026-11-19 9→10 因新增 scheduler-surfaces 卡')
+    assert.equal(disk1.widgetsVersion, 11, '迁移必须把版本写进信封（否则每次读都重迁）；2026-12-09 10→11 因新增三张 table 卡')
     assert.equal(disk1.revision, 8, '迁移应走同一个 revision 守卫写，递增而非重置（夹具 revision=7 ⇒ +1）')
 
     // 幂等：版本已最新 ⇒ 第二次读不得再写盘
@@ -427,7 +440,122 @@ test('host 冒烟：内置卡插在声明位置，但不动用户自己的卡', 
     assert.ok(ids.indexOf('mine-uptime') < ids.indexOf('los-usage'), '用户卡的相对顺序必须保留')
     assert.equal(res.json.widgets.find((x) => x.id === 'mine-uptime').title, '我的探活')
     const onDisk = JSON.parse(readFileSync(join(storeDir, 'widgets.json'), 'utf8'))
-    assert.equal(onDisk.widgetsVersion, 10)
+    assert.equal(onDisk.widgetsVersion, 11)
+  } finally {
+    try { ctx.dispose() } catch { /* ignore */ }
+    rmSync(dshHome, { recursive: true, force: true })
+  }
+})
+
+test('host 冒烟：inventory 三端点返回三台（缺文件=未采集，不写 0）', { skip: HOST_ROOT ? false : '未找到宿主 node_modules，跳过而非假装通过' }, async () => {
+  const dshHome = mkdtempSync(join(process.env.TMPDIR ?? '/tmp', 'dsh-dash-inv-'))
+  const root = join(dshHome, 'storages', 'dashboards')
+  const doc = (hostKey, host) => ({
+    v: 1,
+    hostKey,
+    host,
+    platform: hostKey === 'win' ? 'win32' : 'darwin',
+    capturedAt: new Date().toISOString(),
+    capturedAtEpoch: Math.floor(Date.now() / 1000),
+    elapsedMs: 1,
+    ok: true,
+    coverage: { system: true, agents: true, packages: true, dshPlugins: true, mcpServers: true, skills: true, services: true, ports: true },
+    summary: {
+      agentsTotal: 7, agentsInstalled: 2, packages: 1, dshPlugins: 1, dshPluginsEnabled: 1,
+      mcpServers: 1, skills: 2, services: { running: 1, exited: 0, failed: 0, disabled: 0, neverRun: 0 },
+      servicesTotal: 1, listeningPorts: 3, keyPortsListening: 1,
+    },
+    tables: {
+      system: [{ hostname: host, model: 'Fixture', osName: 'macOS', osVersion: '1.0', osBuild: 'B', arch: 'arm64', uptimeSec: 60, memTotalBytes: 1024, diskTotalBytes: 2048, diskFreeBytes: 1024 }],
+      agents: [{ name: 'claude', installed: true, version: '9.9.9', authAgeSec: 60, authSource: 'file', status: 'ok' }],
+      packages: [], dshPlugins: [{ name: 'dsh-x', version: '1.0.0', enabled: true, source: 'link' }],
+      mcpServers: [], skills: [], ports: [],
+      services: [{ name: 'svc', kind: 'launchd', status: 'running', detail: 'pid 1', pid: 1, lastExitCode: 0, key: true }],
+    },
+    errors: [],
+  })
+  for (const [key, host] of [['Echers-Mbp', 'Echers-Mbp'], ['win', 'DESKTOP-R45553O']]) {
+    const dir = join(root, key, 'inventory')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'latest.json'), JSON.stringify(doc(key, host)))
+  }
+  const prevRoot = process.env.DSH_DASHBOARDS_STORAGE_ROOT
+  process.env.DSH_DASHBOARDS_STORAGE_ROOT = root
+  const ctx = makeCtx()
+  try {
+    const mod = await loadPlugin(dshHome)
+    mod.apply(ctx, {})
+    const dash = findRoute(ctx.routes, '/dashboards')
+    for (const [path, name] of [
+      ['/dashboards/inventory/hardware', 'hardware'],
+      ['/dashboards/inventory/services', 'services'],
+      ['/dashboards/inventory/agents', 'agent-matrix'],
+    ]) {
+      const res = await callRoute(dash, path)
+      assert.equal(res.status, 200, `${path} 必须是 200`)
+      // 快照信封：v / ts / attemptedAt / dataTs / stale / data / error
+      for (const k of ['v', 'ts', 'attemptedAt', 'dataTs', 'stale', 'data', 'error']) {
+        assert.ok(k in res.json, `${path} 缺少信封字段 ${k}`)
+      }
+      assert.deepEqual(res.json.data.hosts.map((h) => h.hostKey), ['Echers-Mbp', 'm3', 'win'])
+      assert.equal(res.json.data.hosts.find((h) => h.hostKey === 'm3').state, 'missing')
+      const table = res.json.data.tables.find((t) => t.name === name)
+      assert.ok(table, `${path} 应包含 ${name} 表`)
+      assert.ok(Array.isArray(table.columns) && Array.isArray(table.rows))
+    }
+  } finally {
+    if (prevRoot === undefined) delete process.env.DSH_DASHBOARDS_STORAGE_ROOT
+    else process.env.DSH_DASHBOARDS_STORAGE_ROOT = prevRoot
+    try { ctx.dispose() } catch { /* ignore */ }
+    rmSync(dshHome, { recursive: true, force: true })
+  }
+})
+
+test('host 冒烟：注册 seam —— 接受/拒绝/撤卡/status', { skip: HOST_ROOT ? false : '未找到宿主 node_modules，跳过而非假装通过' }, async () => {
+  const dshHome = mkdtempSync(join(process.env.TMPDIR ?? '/tmp', 'dsh-dash-reg-'))
+  const ctx = makeCtx()
+  try {
+    const mod = await loadPlugin(dshHome)
+    // hostUrl 指向关闭端口：注册卡的动态 poller 会立刻失败，不会打到真实宿主
+    mod.apply(ctx, { hostUrl: 'http://127.0.0.1:9' })
+    const svc = ctx.get('dashboards')
+    assert.ok(svc && typeof svc.registerWidget === 'function', 'apply 必须提供 dashboards 服务')
+    assert.ok(typeof svc.listWidgets === 'function')
+
+    const reg = {
+      plugin: 'dsh-lot2-metrics', id: 'lot2-metrics', title: 'lot2 指标',
+      group: 'software', type: 'table', endpoint: '/plugins/dsh-lot2-metrics/dashboard',
+      refreshMs: 60000, order: 200, schemaVersion: 1,
+    }
+    const accepted = svc.registerWidget(reg)
+    assert.equal(accepted.ok, true)
+
+    const dash = findRoute(ctx.routes, '/dashboards')
+    const w1 = await callRoute(dash, '/dashboards/widgets')
+    assert.equal(w1.status, 200)
+    assert.ok(w1.json.widgets.some((x) => x.id === 'lot2-metrics'), '注册卡必须出现在 widgets 列表')
+    assert.equal(w1.json.registered, 1)
+
+    const st1 = await callRoute(dash, '/dashboards/status')
+    assert.equal(st1.json.registry.count, 1)
+    assert.deepEqual(st1.json.registry.rejected, [])
+
+    const regList = await callRoute(dash, '/dashboards/registry')
+    assert.equal(regList.status, 200)
+    assert.equal(regList.json.widgets[0].endpoint, '/plugins/dsh-lot2-metrics/dashboard')
+
+    // 拒绝两条：前缀不符 + 重复 id —— 都必须进 rejected[]，且不产生 poller/卡片
+    assert.equal(svc.registerWidget({ ...reg, id: 'bad-prefix', endpoint: '/plugins/other/x' }).ok, false)
+    assert.equal(svc.registerWidget({ ...reg, title: 'dup' }).ok, false)
+    const st2 = await callRoute(dash, '/dashboards/status')
+    assert.equal(st2.json.registry.count, 1)
+    assert.equal(st2.json.registry.rejected.length, 2)
+
+    // 撤卡：卡片从列表消失（卸载/重载语义）
+    accepted.dispose()
+    const w2 = await callRoute(dash, '/dashboards/widgets')
+    assert.equal(w2.json.widgets.some((x) => x.id === 'lot2-metrics'), false)
+    assert.equal((await callRoute(dash, '/dashboards/status')).json.registry.count, 0)
   } finally {
     try { ctx.dispose() } catch { /* ignore */ }
     rmSync(dshHome, { recursive: true, force: true })

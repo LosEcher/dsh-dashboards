@@ -5,9 +5,18 @@ import { GROUP_ORDER, groupOf, groupWidgets, FALLBACK_GROUP } from '../lib/group
 test('已登记的内置卡落进对的段（抽查每段一张）', () => {
   assert.equal(groupOf({ id: 'host-restart', type: 'host' }), 'status')
   assert.equal(groupOf({ id: 'los-nodes', type: 'matrix' }), 'fleet')
+  assert.equal(groupOf({ id: 'agent-inventory', type: 'table' }), 'software')
   assert.equal(groupOf({ id: 'ai-quota', type: 'quota' }), 'cost')
   assert.equal(groupOf({ id: 'mbp-disk', type: 'disk' }), 'local')
   assert.equal(groupOf({ id: 'feed-digests', type: 'feed' }), 'input')
+})
+
+test('设备与软件看板的段：hardware→fleet、services→status、agents→software', () => {
+  assert.equal(groupOf({ id: 'fleet-hardware', type: 'table' }), 'fleet')
+  assert.equal(groupOf({ id: 'fleet-services', type: 'table' }), 'status')
+  assert.equal(groupOf({ id: 'agent-inventory', type: 'table' }), 'software')
+  // 段顺序：software 在 fleet 与 cost 之间
+  assert.deepEqual(GROUP_ORDER, ['status', 'fleet', 'software', 'cost', 'local', 'input'])
 })
 
 test('未知 id 按类型兜底（用户手写 store 里的自定义卡）', () => {

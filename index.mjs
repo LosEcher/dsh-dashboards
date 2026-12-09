@@ -33,6 +33,7 @@ import { createConnection } from 'node:net'
 import { createHash } from 'node:crypto'
 import { parseLoadavg, parseVmStat, parseIostatCpu, parseDf, parseNetstatIb, parsePrometheus, parseKumaMetrics, fillGapPoints, historyPointChanged, shouldRefreshSlow, bucketKey, accumulateBucket, finalizeBucket, bucketFromRow, downsampleAnchored, HISTORY_METRICS, detectSustainedGrowth, detectStepChange, detectTrendDrift, z4proToRows } from './lib/parsers.mjs'
 import { makePoller, startPoller, touchActivity, sleep } from './lib/poller.mjs'
+import { createWidgetRegistry } from './lib/registry.mjs'
 // writeJsonAtomic: 2026-12-02 补。saveAggregates / history 裁剪都调它，但一直没 import
 // 抛 ReferenceError，被两处 try/catch 吞掉 => history-min/hour 自 9-19 起从未写成功。
 import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory, writeJsonAtomic, SNAPSHOT_VERSION } from './lib/safety.mjs'
@@ -242,6 +243,10 @@ const ALLOWED_ENDPOINTS = new Set([
   '/dashboards/health',
   '/dashboards/superagent',
   '/dashboards/scheduler',
+  // 设备与软件看板（2026-12-09 P0）：读三台 fleet-inventory 快照，只呈现不采集。
+  '/dashboards/inventory/hardware',
+  '/dashboards/inventory/services',
+  '/dashboards/inventory/agents',
 ])
 
 /** superagent 调度快照（dsfolder 的 superagent-status --snapshot 每轮原子写入）。 */
@@ -287,15 +292,21 @@ const DEFAULT_WIDGETS = [
   { id: 'los-latency', type: 'chart', endpoint: '/dashboards/los/trends', title: 'provider 延迟', refreshMs: 300000 },
   { id: 'mbp-load', type: 'chart', endpoint: '/dashboards/macos/history', title: '本机负载', refreshMs: 30000 },
   { id: 'fleet-hosts', type: 'fleet', endpoint: '/dashboards/fleet', title: '设备心跳', refreshMs: 60000 },
+  // 设备与软件看板（2026-12-09）：采集层在 dsfolder/scripts/fleet-probe，三台机器各自
+  // 300s 产出 latest.json，M1 的 fleet-collect 汇总到 ~/.dsh/storages/dashboards/<host>/inventory/。
+  // 本插件只读、只呈现，不做 SSH、不重算覆盖率。
+  { id: 'fleet-hardware', type: 'table', endpoint: '/dashboards/inventory/hardware', title: '设备与硬件', refreshMs: 60000 },
   { id: 'mbp-mem', type: 'stat', endpoint: '/dashboards/macos', title: '本机内存', refreshMs: 30000 },
   // 磁盘（2026-10-22）：三口径卡片——硬可用 / 可清除 / 有效可用，数据来自 readDiskSnapshot()
   // （与告警同一份快照）。60s 节奏：磁盘是慢变量，且 probe 每次约 45ms。
   { id: 'mbp-disk', type: 'disk', endpoint: '/dashboards/macos', title: '本机磁盘', refreshMs: 60000 },
   { id: 'svc-probe', type: 'list', endpoint: '/dashboards/probe', title: '关键服务', refreshMs: 30000 },
   { id: 'kuma-status', type: 'list', endpoint: '/dashboards/kuma', title: '服务状态', refreshMs: 30000 },
+  { id: 'fleet-services', type: 'table', endpoint: '/dashboards/inventory/services', title: '设备服务', refreshMs: 60000 },
   { id: 'feed-digests', type: 'feed', endpoint: '/dashboards/feed/digests', title: 'feed 采集摘要', refreshMs: 60000 },
   { id: 'surge-ai-rep', type: 'surge', endpoint: '/dashboards/surge/ai-reputation', title: 'Surge 节点信誉', refreshMs: 30000 },
   { id: 'surge-packy', type: 'packy', endpoint: '/dashboards/surge/packy', title: 'PackyCode 出口', refreshMs: 60000 },
+  { id: 'agent-inventory', type: 'table', endpoint: '/dashboards/inventory/agents', title: 'Agent 与插件', refreshMs: 120000 },
   { id: 'ai-quota', type: 'quota', endpoint: '/dashboards/ai-quota', title: 'AI 额度', refreshMs: 60000 },
   { id: 'dsh-usage', type: 'usage', endpoint: '/dashboards/dsh/usage', title: 'DSH 消耗 7d', refreshMs: 120000 },
   { id: 'usage-reconcile', type: 'reconcile', endpoint: '/dashboards/usage/reconcile', title: '消耗对账', refreshMs: 120000 },
@@ -2112,8 +2123,9 @@ function round2(n) { return Math.round(n * 100) / 100 }
 //   **已有安装静默不可见**（surge-packy / z4pro-health 踩过同一个坑）。
 // 2026-10-25：4 → 5，新增 net-summary / net-trend 两张内置卡（A 批）。
 // 2026-10-26：5 → 6，新增 host-restart（宿主重启卡）。
+// 2026-12-09：10 → 11，新增 fleet-hardware / fleet-services / agent-inventory 三张 table 卡。
 // 同一个坑第三次提醒：store 存在即完全取代 DEFAULT_WIDGETS，不 bump ⇒ 对已有安装静默不可见。
-const DEFAULT_WIDGETS_VERSION = 10
+const DEFAULT_WIDGETS_VERSION = 11
 
 /**
  * Merge newly added built-in widgets into an existing store **at their declared
@@ -2197,9 +2209,10 @@ function loadWidgets() {
   return loadWidgetStore().widgets
 }
 
-function saveWidgets(widgets, expectedRevision = null) {
+function saveWidgets(widgets, expectedRevision = null, extraEndpoints = null, extraTracked = []) {
+  const allowed = (endpoint) => ALLOWED_ENDPOINTS.has(endpoint) || (extraEndpoints ? extraEndpoints.has(endpoint) : false)
   const cleaned = (Array.isArray(widgets) ? widgets : [])
-    .filter((w) => w && typeof w.id === 'string' && ALLOWED_ENDPOINTS.has(w.endpoint))
+    .filter((w) => w && typeof w.id === 'string' && allowed(w.endpoint))
     .map((w) => ({
       id: w.id, type: w.type ?? 'stat', endpoint: w.endpoint,
       title: String(w.title ?? w.id), refreshMs: Number(w.refreshMs ?? 30000),
@@ -2207,11 +2220,12 @@ function saveWidgets(widgets, expectedRevision = null) {
   // 记录"用户删掉了哪些内置项"。只能记录**用户当时看得见**的那些：拿迁移前的
   // store 内容作基准，否则一个尚未出现在该 store 里的新内置项会被误记为"已删除"，
   // 于是永远进不来（这正是要修的 bug 的镜像版本）。
+  // P1：注册卡同样参与"删掉不复活"——extraTracked 是当前注册表里的卡。
   const before = loadWidgetStore()
   const beforeIds = new Set((before.widgets ?? []).map((w) => w?.id))
   const kept = new Set(cleaned.map((w) => w.id))
   const previouslyRemoved = new Set(before.removedDefaults ?? [])
-  for (const d of DEFAULT_WIDGETS) {
+  for (const d of [...DEFAULT_WIDGETS, ...extraTracked]) {
     if (kept.has(d.id)) previouslyRemoved.delete(d.id)             // 用户又加回来了
     else if (beforeIds.has(d.id)) previouslyRemoved.add(d.id)      // 看得见却没保留 = 显式删除
   }
@@ -2386,6 +2400,364 @@ function registerMirror(ctx, cfg) {
   ctx.logger.info(`[dsh-dashboards] mirror 模式：不采集/不落盘/不告警，/dashboards/* → ${upstream}`)
 }
 
+/** ── 设备与软件看板（P0-3，2026-12-09） ───────────────────────────────
+ * 数据面唯一生产者是 dsfolder/scripts/fleet-probe（三台各自 300s 产出 latest.json），
+ * M1 的 fleet-collect 汇总到 `~/.dsh/storages/dashboards/<host>/inventory/latest.json`。
+ * 本插件**只读**：不 SSH、不采集、不重算 coverage。
+ *
+ * 三态口径（任何一步失败都不许伪装新鲜）：
+ *   missing         文件不存在（该主机从未交付）→ 行内数字全 null，不写 0
+ *   bad-json        文件存在但解析失败            → ok:false + reason
+ *   incompatible-v  v 不是 1（契约变了）          → 不渲染任何数字
+ *   remote-not-ok   采集端自己写 ok:false         → 不沿用上一次值（该主机不出行）
+ *   stale           capturedAt 超过 10 分钟       → 数字仍显示，但标 stale
+ */
+const INVENTORY_HOSTS = ['Echers-Mbp', 'm3', 'win']
+const INVENTORY_STALE_MS = 10 * 60_000
+const AGENT_ORDER = ['claude', 'codex', 'gemini', 'grok', 'kimi', 'opencode', 'dsh']
+
+function dashboardsRoot() {
+  // 测试可指向夹具目录；生产恒为 DSH home 下的 storages/dashboards。
+  return process.env.DSH_DASHBOARDS_STORAGE_ROOT || join(HOME, 'storages/dashboards')
+}
+function tsMs(ts) {
+  const n = new Date(ts).getTime()
+  return Number.isFinite(n) ? n : null
+}
+function fmtAgeSec(sec) {
+  if (sec == null || !Number.isFinite(sec)) return null
+  if (sec < 60) return `${Math.round(sec)}s`
+  if (sec < 3600) return `${Math.round(sec / 60)}m`
+  if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`
+  return `${(sec / 86400).toFixed(1)}d`
+}
+function fmtG(bytes) {
+  if (bytes == null || !Number.isFinite(Number(bytes))) return null
+  return `${(Number(bytes) / 1024 ** 3).toFixed(1)}G`
+}
+function fmtUptime(sec) {
+  if (sec == null || !Number.isFinite(Number(sec))) return null
+  const s = Number(sec)
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`
+}
+function pctText(v) {
+  if (v == null || !Number.isFinite(Number(v))) return null
+  return `${Number(v).toFixed(1)}%`
+}
+
+/**
+ * 读一台主机的 inventory 快照。只读，绝不创建/修复文件。
+ * @returns {{hostKey:string,host:string,label:string,ok:boolean,reason:string|null,
+ *   capturedAt:string|null,ageSec:number|null,stale:boolean|null,
+ *   coverage:object|null,doc:object|null,v?:any}}
+ */
+export function readInventoryHost(hostKey, nowMs = Date.now()) {
+  const base = {
+    hostKey,
+    host: hostKey,
+    label: hostKey,
+    ok: false,
+    reason: null,
+    capturedAt: null,
+    ageSec: null,
+    stale: null,
+    coverage: null,
+    doc: null,
+  }
+  let raw
+  try {
+    raw = readFileSync(join(dashboardsRoot(), hostKey, 'inventory', 'latest.json'), 'utf8')
+  } catch {
+    return { ...base, reason: 'missing' }
+  }
+  let doc
+  try {
+    doc = JSON.parse(raw)
+  } catch {
+    return { ...base, reason: 'bad-json' }
+  }
+  if (!doc || typeof doc !== 'object' || doc.v !== 1) {
+    return { ...base, reason: 'incompatible-v', v: doc && typeof doc === 'object' ? doc.v ?? null : null }
+  }
+  const system = Array.isArray(doc.tables?.system) ? doc.tables.system[0] ?? null : null
+  const label = typeof doc.host === 'string' && doc.host ? doc.host : system?.hostname || hostKey
+  const capturedAt = typeof doc.capturedAt === 'string' ? doc.capturedAt : null
+  const t = tsMs(capturedAt)
+  const ageSec = t == null ? null : Math.max(0, Math.round((nowMs - t) / 1000))
+  const stale = ageSec == null ? true : ageSec * 1000 > INVENTORY_STALE_MS
+  const common = {
+    ...base,
+    host: label,
+    label,
+    capturedAt,
+    ageSec,
+    stale,
+    coverage: doc.coverage ?? null,
+    doc,
+    ok: doc.ok !== false,
+  }
+  if (doc.ok === false) return { ...common, ok: false, reason: 'remote-not-ok' }
+  return common
+}
+
+function hostStateOf(inv) {
+  if (inv.reason === 'missing') return 'missing'
+  if (!inv.ok) return 'error'
+  return inv.stale ? 'stale' : 'ok'
+}
+
+function hostStates(list) {
+  return list.map((h) => ({
+    host: h.label,
+    hostKey: h.hostKey,
+    ok: h.ok,
+    reason: h.reason,
+    state: hostStateOf(h),
+    ageSec: h.ageSec,
+    capturedAt: h.capturedAt,
+    coverage: h.coverage,
+  }))
+}
+
+/** hardware：三台 system + 现有心跳样本的实时负载/CPU/内存/磁盘/心跳。 */
+export function collectInventoryHardware(nowMs = Date.now()) {
+  let fleet = []
+  try {
+    fleet = collectFleetHosts().hosts
+  } catch {
+    fleet = []
+  }
+  const fleetBy = new Map(fleet.map((h) => [h.host, h]))
+  const hosts = INVENTORY_HOSTS.map((key) => readInventoryHost(key, nowMs))
+  const rows = hosts.map((inv) => {
+    const sys = inv.ok ? inv.doc.tables?.system?.[0] ?? null : null
+    const live = fleetBy.get(inv.hostKey) ?? null
+    const disk = sys?.diskTotalBytes != null && sys?.diskFreeBytes != null
+      ? `${fmtG(sys.diskFreeBytes)} 可用 / ${fmtG(sys.diskTotalBytes)}`
+      : null
+    return {
+      host: inv.label,
+      hostKey: inv.hostKey,
+      model: sys?.model ?? null,
+      os: sys ? [sys.osName, sys.osVersion, sys.osBuild ? `(${sys.osBuild})` : null].filter(Boolean).join(' ') : null,
+      uptime: fmtUptime(sys?.uptimeSec),
+      mem: fmtG(sys?.memTotalBytes),
+      disk,
+      load: live?.load1 != null ? Number(live.load1).toFixed(1) : null,
+      cpu: pctText(live?.cpuUsedPct),
+      memPct: pctText(live?.memUsedPct),
+      diskPct: pctText(live?.diskUsedPct),
+      heartbeat: fmtAgeSec(live?.ageSec),
+      state: hostStateOf(inv),
+      reason: inv.reason,
+      capturedAt: inv.capturedAt,
+      ageSec: inv.ageSec,
+    }
+  })
+  return {
+    hosts: hostStates(hosts),
+    tables: [{
+      name: 'hardware',
+      title: '设备与硬件',
+      columns: [
+        { key: 'host', label: '设备' },
+        { key: 'model', label: '机型' },
+        { key: 'os', label: '系统' },
+        { key: 'uptime', label: '运行时长', align: 'right' },
+        { key: 'mem', label: '内存', align: 'right' },
+        { key: 'disk', label: '磁盘', align: 'right' },
+        { key: 'load', label: '负载', align: 'right' },
+        { key: 'cpu', label: 'CPU', align: 'right' },
+        { key: 'memPct', label: '内存%', align: 'right' },
+        { key: 'diskPct', label: '磁盘%', align: 'right' },
+        { key: 'heartbeat', label: '心跳', align: 'right' },
+        { key: 'state', label: '状态' },
+      ],
+      rows,
+    }],
+  }
+}
+
+/** services：三台 services 全量 + 每台 summary.services。 */
+export function collectInventoryServices(nowMs = Date.now()) {
+  const hosts = INVENTORY_HOSTS.map((key) => readInventoryHost(key, nowMs))
+  const rows = []
+  const summary = []
+  for (const inv of hosts) {
+    const services = inv.ok && Array.isArray(inv.doc.tables?.services) ? inv.doc.tables.services : []
+    const s = inv.ok ? inv.doc.summary?.services ?? null : null
+    summary.push({
+      host: inv.label,
+      hostKey: inv.hostKey,
+      ok: inv.ok,
+      reason: inv.reason,
+      state: hostStateOf(inv),
+      ageSec: inv.ageSec,
+      services: s,
+      total: inv.ok ? inv.doc.summary?.servicesTotal ?? services.length : null,
+    })
+    for (const svc of services) {
+      if (!svc || typeof svc.name !== 'string') continue
+      rows.push({
+        host: inv.label,
+        hostKey: inv.hostKey,
+        name: svc.name,
+        status: svc.status ?? null,
+        detail: svc.detail ?? null,
+        key: !!svc.key,
+        lastExitCode: svc.lastExitCode ?? null,
+      })
+    }
+  }
+  return {
+    hosts: hostStates(hosts),
+    summary,
+    tables: [{
+      name: 'services',
+      title: '设备服务',
+      columns: [
+        { key: 'host', label: '设备' },
+        { key: 'name', label: '服务' },
+        { key: 'status', label: '状态' },
+        { key: 'detail', label: '说明' },
+        { key: 'key', label: '关键' },
+      ],
+      rows,
+    }],
+  }
+}
+
+function agentCell(agent) {
+  if (!agent || !agent.installed) return { text: '—', status: 'idle' }
+  const ver = agent.version ?? '?'
+  if (agent.authAgeSec != null) return { text: `${ver} · ${fmtAgeSec(agent.authAgeSec)} 前`, status: 'done' }
+  if (agent.authSource === 'keychain-unknown') return { text: `${ver} · Keychain`, status: 'done' }
+  if (agent.authSource === null && agent.status === 'no-auth-file') return { text: `${ver} · 未登录`, status: 'warning' }
+  if (agent.authSource === null) return { text: `${ver} · 无授权探针`, status: 'warning' }
+  return { text: `${ver} · ?`, status: 'warning' }
+}
+
+/** agents：7 个 Agent × 三台矩阵 + M1 的 DSH 插件表 + 各机 MCP/skills 计数。 */
+export function collectInventoryAgents(nowMs = Date.now()) {
+  const hosts = INVENTORY_HOSTS.map((key) => readInventoryHost(key, nowMs))
+  const columns = [{ key: 'agent', label: 'Agent' }].concat(
+    hosts.map((h) => ({ key: h.hostKey, label: h.label, align: 'left' })),
+  )
+  const rows = AGENT_ORDER.map((name) => {
+    const row = { agent: name }
+    for (const inv of hosts) {
+      const list = inv.ok && Array.isArray(inv.doc.tables?.agents) ? inv.doc.tables.agents : []
+      row[inv.hostKey] = agentCell(list.find((a) => a && a.name === name) ?? null)
+    }
+    return row
+  })
+
+  const m1 = hosts[0]
+  const plugins = m1.ok && Array.isArray(m1.doc.tables?.dshPlugins)
+    ? m1.doc.tables.dshPlugins
+      .filter((p) => p && typeof p.name === 'string')
+      .map((p) => ({ name: p.name, version: p.version ?? null, enabled: !!p.enabled, source: p.source ?? null }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+    : []
+
+  const counts = hosts.map((inv) => {
+    const d = inv.ok ? inv.doc : null
+    const agents = Array.isArray(d?.tables?.agents) ? d.tables.agents : []
+    return {
+      host: inv.label,
+      hostKey: inv.hostKey,
+      state: hostStateOf(inv),
+      agentsInstalled: d ? agents.filter((a) => a && a.installed).length : null,
+      mcpServers: d ? (Array.isArray(d.tables?.mcpServers) ? d.tables.mcpServers.length : null) : null,
+      skills: d ? d.summary?.skills ?? null : null,
+      dshPluginsEnabled: d ? d.summary?.dshPluginsEnabled ?? null : null,
+    }
+  })
+
+  return {
+    hosts: hostStates(hosts),
+    tables: [
+      { name: 'agent-matrix', title: 'Agent × 设备', columns, rows },
+      {
+        name: 'dsh-plugins',
+        title: 'DSH 插件（Echers-Mbp）',
+        columns: [
+          { key: 'name', label: '插件' },
+          { key: 'version', label: '版本', align: 'right' },
+          { key: 'enabled', label: '启用' },
+          { key: 'source', label: '来源' },
+        ],
+        rows: plugins,
+      },
+      {
+        name: 'inventory-counts',
+        title: '软件计数',
+        columns: [
+          { key: 'host', label: '设备' },
+          { key: 'agentsInstalled', label: 'Agent', align: 'right' },
+          { key: 'mcpServers', label: 'MCP', align: 'right' },
+          { key: 'skills', label: 'skills', align: 'right' },
+          { key: 'dshPluginsEnabled', label: 'DSH 插件', align: 'right' },
+        ],
+        rows: counts,
+      },
+    ],
+  }
+}
+
+function collectFleetHosts() {
+  const root = dashboardsRoot()
+  let names = []
+  try {
+    names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+  } catch { return { hosts: [] } }
+  const d = new Date()
+  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+  const hosts = []
+  for (const name of names) {
+    const file = join(root, name, 'samples', `${day}.jsonl`)
+    let rows = []
+    try {
+      rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-5).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
+    } catch { continue }
+    if (!rows.length) continue
+    const last = rows[rows.length - 1]
+    const tsMs = new Date(last.ts).getTime()
+    // 双采样差异（2026-12-02）：单次采样不下结论，把与上一条的差一并给出，
+    // 让「CPU 78%」能自己说明是持续高位还是刚从 20% 冲上来。
+    const prev = rows.length > 1 ? rows[rows.length - 2] : null
+    const numDiff = (a, b) => (typeof a === 'number' && typeof b === 'number') ? Math.round((a - b) * 10) / 10 : null
+    const delta = prev ? {
+      dtSec: Number.isFinite(new Date(prev.ts).getTime()) ? Math.round((tsMs - new Date(prev.ts).getTime()) / 1000) : null,
+      load1: numDiff(last.load1, prev.load1),
+      cpuUsedPct: numDiff(last.cpuUsedPct, prev.cpuUsedPct),
+      memUsedPct: numDiff(last.memUsedPct, prev.memUsedPct),
+    } : null
+    hosts.push({
+      host: name,
+      label: last.host ?? name,
+      platform: last.platform ?? null,
+      ts: last.ts,
+      ageSec: Number.isFinite(tsMs) ? Math.max(0, Math.round((Date.now() - tsMs) / 1000)) : null,
+      load1: last.load1 ?? null,
+      cpuUsedPct: last.cpuUsedPct ?? null,
+      memUsedPct: last.memUsedPct ?? null,
+      diskUsedPct: last.diskUsedPct ?? null,
+      netInBps: last.netInBps ?? null,
+      netOutBps: last.netOutBps ?? null,
+      loadKind: last.loadKind ?? null,
+      cores: last.cores ?? null,
+      delta,
+      samples: rows.length,
+    })
+  }
+  hosts.sort((a, b) => String(a.host).localeCompare(String(b.host)))
+  return { hosts }
+}
+
 /** ── 插件主体 ─────────────────────────────────────────────────────── */
 export function apply(ctx, config) {
   const cfg = resolveConfig(config)
@@ -2398,6 +2770,80 @@ export function apply(ctx, config) {
     return
   }
   const tokens = resolveTokens(cfg)
+
+  // ── P1 注册 seam（2026-12-09）──────────────────────────────────────────
+  // 第三方插件经 `ctx.get('dashboards').registerWidget(...)` 注册看板卡。
+  // 注册卡**不进 DEFAULT_WIDGETS、不 bump 版本**；合并顺序：内置/用户 store → 注册卡。
+  // 用户 store 里已有同 id 时用户配置优先；用户显式删掉的注册卡记进 removedDefaults，
+  // 不会被下一次注册复活（与内置卡的处置一致）。
+  const registeredPollers = new Map()
+  const widgetRegistry = createWidgetRegistry({
+    reservedIds: new Set(DEFAULT_WIDGETS.map((w) => w.id)),
+    onChange: () => syncRegisteredPollers(),
+  })
+
+  function registeredPollerFor(endpoint) {
+    for (const rec of registeredPollers.values()) if (rec.endpoint === endpoint) return rec.poller
+    return null
+  }
+
+  /** 注册卡只允许同源 `/plugins/` 路径（registry 已校验），这里用宿主回环地址取数。 */
+  async function collectRegisteredEndpoint(endpoint) {
+    const base = String(cfg.hostUrl ?? '').replace(/\/+$/, '')
+    const res = await fetch(base + endpoint, { signal: AbortSignal.timeout(5000) })
+    if (!res.ok) throw new Error(`${endpoint} HTTP ${res.status}`)
+    return await res.json()
+  }
+
+  /** 与注册表同步动态 poller：注册→起（立即首刷）；撤销/卸载→停。被拒的注册不会走到这里。 */
+  function syncRegisteredPollers() {
+    const wanted = new Map(widgetRegistry.listWidgets().map((w) => [w.id, w]))
+    for (const [id, rec] of [...registeredPollers]) {
+      if (!wanted.has(id)) {
+        clearInterval(rec.timer)
+        registeredPollers.delete(id)
+      }
+    }
+    for (const [id, w] of wanted) {
+      if (registeredPollers.has(id)) continue
+      const poller = makePoller({
+        id: `registered:${id}`,
+        collect: () => collectRegisteredEndpoint(w.endpoint),
+        intervalMs: w.refreshMs,
+        timeoutMs: 5000,
+      })
+      const timer = startPoller(poller, w.refreshMs, { immediate: true })
+      registeredPollers.set(id, { poller, timer, endpoint: w.endpoint })
+    }
+  }
+
+  /** 生效的 widget 列表：内置/用户 store + 注册卡（用户已删的不复活；僵尸 /plugins/ 卡丢弃）。 */
+  function loadEffectiveWidgets() {
+    const store = loadWidgetStore()
+    const base = store.widgets ?? []
+    const removed = new Set(store.removedDefaults ?? [])
+    const baseIds = new Set(base.map((w) => w?.id))
+    const cleaned = base.filter((w) => {
+      if (!w || typeof w.endpoint !== 'string') return false
+      if (!w.endpoint.startsWith('/plugins/')) return true
+      return ALLOWED_ENDPOINTS.has(w.endpoint) || widgetRegistry.hasEndpoint(w.endpoint)
+    })
+    const extra = widgetRegistry.listWidgets()
+      .filter((r) => !baseIds.has(r.id) && !removed.has(r.id))
+      .map((r) => ({ id: r.id, type: r.type, endpoint: r.endpoint, title: r.title, refreshMs: r.refreshMs }))
+    return [...cleaned, ...extra]
+  }
+
+  try {
+    ctx.effect(() => ctx.provide('dashboards', {
+      registerWidget: (reg) => widgetRegistry.register(reg),
+      listWidgets: () => widgetRegistry.listWidgets(),
+    }))
+    moduleLogger?.info?.('[dsh-dashboards] service provided: dashboards')
+  } catch (error) {
+    // 已被别的 fiber 提供/宿主版本不认 provide 时只降级，不拖垮整树
+    moduleLogger?.warn?.(`[dsh-dashboards] cannot provide dashboards service: ${error instanceof Error ? error.message : String(error)}`)
+  }
 
   // 各后端轮询器（los 按子路径各自缓存；macos/probe/glances/kuma 各一）
   // 声明式 DataSource（lib/poller.mjs 基座）：统一 stale-while-revalidate /
@@ -2768,6 +3214,12 @@ function collectSchedulerSurfaces() {
 }
 
   const schedulerSurfaces = makePoller({ id: 'scheduler-surfaces', collect: () => collectSchedulerSurfaces(), intervalMs: 60000, timeoutMs: 8000 })
+  // 设备与软件看板（P0-3）：纯文件读取（本地 latest.json，已经由 fleet-collect 汇总），
+  // 5s 超时只是兜底——读三份 ~20KB JSON 实测 < 10ms。节奏与采集端一致：
+  // hardware/services 60s，agents 120s（Agent 版本与插件表是慢变量）。
+  const inventoryHardware = makePoller({ id: 'inventory-hardware', collect: () => collectInventoryHardware(), intervalMs: 60000, timeoutMs: 5000 })
+  const inventoryServices = makePoller({ id: 'inventory-services', collect: () => collectInventoryServices(), intervalMs: 60000, timeoutMs: 5000 })
+  const inventoryAgents = makePoller({ id: 'inventory-agents', collect: () => collectInventoryAgents(), intervalMs: 120000, timeoutMs: 5000 })
 
 /** ── 设备心跳（fleet）：读各机推送/汇总到 storages/dashboards/<host>/samples/ 的样本 ──
  * 采集端是各机的廉价脚本（sysctl/vm_stat/CIM，60s 一条）；本插件只读文件、不做网络。
@@ -2874,55 +3326,6 @@ const fleetSnapshot = () => ({ v: SNAPSHOT_VERSION, ts: isoNow(), attemptedAt: i
 // 让 snapshot 聚合器能像 poller 一样取它（get + snapshot 两个方法就够）
 const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSnapshot() }
 
-function collectFleetHosts() {
-  const root = join(HOME, 'storages/dashboards')
-  let names = []
-  try {
-    names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
-  } catch { return { hosts: [] } }
-  const d = new Date()
-  const day = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
-  const hosts = []
-  for (const name of names) {
-    const file = join(root, name, 'samples', `${day}.jsonl`)
-    let rows = []
-    try {
-      rows = readFileSync(file, 'utf8').split('\n').filter(Boolean).slice(-5).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean)
-    } catch { continue }
-    if (!rows.length) continue
-    const last = rows[rows.length - 1]
-    const tsMs = new Date(last.ts).getTime()
-    // 双采样差异（2026-12-02）：单次采样不下结论，把与上一条的差一并给出，
-    // 让「CPU 78%」能自己说明是持续高位还是刚从 20% 冲上来。
-    const prev = rows.length > 1 ? rows[rows.length - 2] : null
-    const numDiff = (a, b) => (typeof a === 'number' && typeof b === 'number') ? Math.round((a - b) * 10) / 10 : null
-    const delta = prev ? {
-      dtSec: Number.isFinite(new Date(prev.ts).getTime()) ? Math.round((tsMs - new Date(prev.ts).getTime()) / 1000) : null,
-      load1: numDiff(last.load1, prev.load1),
-      cpuUsedPct: numDiff(last.cpuUsedPct, prev.cpuUsedPct),
-      memUsedPct: numDiff(last.memUsedPct, prev.memUsedPct),
-    } : null
-    hosts.push({
-      host: name,
-      label: last.host ?? name,
-      platform: last.platform ?? null,
-      ts: last.ts,
-      ageSec: Number.isFinite(tsMs) ? Math.max(0, Math.round((Date.now() - tsMs) / 1000)) : null,
-      load1: last.load1 ?? null,
-      cpuUsedPct: last.cpuUsedPct ?? null,
-      memUsedPct: last.memUsedPct ?? null,
-      diskUsedPct: last.diskUsedPct ?? null,
-      netInBps: last.netInBps ?? null,
-      netOutBps: last.netOutBps ?? null,
-      loadKind: last.loadKind ?? null,
-      cores: last.cores ?? null,
-      delta,
-      samples: rows.length,
-    })
-  }
-  hosts.sort((a, b) => String(a.host).localeCompare(String(b.host)))
-  return { hosts }
-}
 
   const pollerByEndpoint = {
     '/dashboards/los/usage': losUsage,
@@ -2953,6 +3356,9 @@ function collectFleetHosts() {
     '/dashboards/host-restart': hostRestart,
     '/dashboards/health': healthPanel,
     '/dashboards/scheduler': schedulerSurfaces,
+    '/dashboards/inventory/hardware': inventoryHardware,
+    '/dashboards/inventory/services': inventoryServices,
+    '/dashboards/inventory/agents': inventoryAgents,
   }
 
   // 告警判定第一阶段：每 60 秒跑一次，只写 alerts.jsonl 与 alert-state.json，不通知。
@@ -2964,6 +3370,9 @@ function collectFleetHosts() {
 
   const timers = [
     startPoller(schedulerSurfaces, 60000),
+    startPoller(inventoryHardware, 60000),
+    startPoller(inventoryServices, 60000),
+    startPoller(inventoryAgents, 120000),
     startPoller(losUsage, cfg.losPollMs),
     startPoller(losTrends, Math.max(cfg.losPollMs, 120000)),
     startPoller(losMetrics, Math.max(cfg.losPollMs, 120000)),
@@ -3117,7 +3526,9 @@ function collectFleetHosts() {
         packyProbe: s(packyProbe),
         dsh: { usage: s(dshUsage), reconcile: s(usageReconcile) },
       },
-      widgets: loadWidgets().length,
+      widgets: loadEffectiveWidgets().length,
+      // P1 注册 seam：注册了哪些卡、拒绝了哪些（拒绝原因永远可见，不静默）
+      registry: widgetRegistry.status(),
     }
   }
   ctx.effect(() => ctx.webServer.register({
@@ -3152,7 +3563,7 @@ function collectFleetHosts() {
           backendsOk: healthy(backends.probe) + healthy(backends.macos) + healthy(backends.los?.usage),
         },
         lastError: failures[0]?.error ?? null,
-        detail: { backends, widgets: status.widgets ?? 0, recentFailures: failures.slice(0, 5) },
+        detail: { backends, widgets: status.widgets ?? 0, recentFailures: failures.slice(0, 5), registry: status.registry ?? null },
       })
     },
   }), 'dsh-dashboards: route /plugins/dsh-dashboards/status')
@@ -3171,7 +3582,7 @@ function collectFleetHosts() {
         // 2026-09-01 per-widget deadline：单个后端再慢（get 的 freshWaitCapMs 兜底之外）
         // 也不拖全量——超时回该 poller 当前快照并标记 deadlineExceeded（数据可能旧）。
         if (method === 'GET' && path === '/dashboards/snapshot') {
-          const widgets = loadWidgets()
+          const widgets = loadEffectiveWidgets()
           const boundedGet = async (p) => {
             const snap = await Promise.race([
               p.get(),
@@ -3180,7 +3591,7 @@ function collectFleetHosts() {
             return snap
           }
           const items = await Promise.all(widgets.map(async (w) => {
-            const p = pollerByEndpoint[w.endpoint]
+            const p = pollerByEndpoint[w.endpoint] ?? registeredPollerFor(w.endpoint)
             if (!p) {
               return { id: w.id, type: w.type, endpoint: w.endpoint, title: w.title, refreshMs: w.refreshMs, snap: { ts: null, data: null, error: `未知 endpoint ${w.endpoint}` } }
             }
@@ -3194,6 +3605,15 @@ function collectFleetHosts() {
           sendJson(res, 200, dashStatus())
           return
         }
+        // P1 注册清单（只读）：谁注册了什么、被拒了什么。
+        if (method === 'GET' && path === '/dashboards/registry') {
+          sendJson(res, 200, {
+            ts: new Date().toISOString(),
+            ...widgetRegistry.status(),
+            widgets: widgetRegistry.listWidgets(),
+          })
+          return
+        }
         if (method === 'GET' && path === '/dashboards/los/usage') { sendJson(res, 200, await losUsage.get()); return }
         if (method === 'GET' && path === '/dashboards/los/trends') { sendJson(res, 200, await losTrends.get()); return }
         if (method === 'GET' && path === '/dashboards/los/metrics') { sendJson(res, 200, await losMetrics.get()); return }
@@ -3205,6 +3625,9 @@ function collectFleetHosts() {
         if (method === 'GET' && path === '/dashboards/gate/reasons') { sendJson(res, 200, await gateReasons.get()); return }
         if (method === 'GET' && path === '/dashboards/superagent') { sendJson(res, 200, await superagent.get()); return }
         if (method === 'GET' && path === '/dashboards/scheduler') { sendJson(res, 200, await schedulerSurfaces.get()); return }
+        if (method === 'GET' && path === '/dashboards/inventory/hardware') { sendJson(res, 200, await inventoryHardware.get()); return }
+        if (method === 'GET' && path === '/dashboards/inventory/services') { sendJson(res, 200, await inventoryServices.get()); return }
+        if (method === 'GET' && path === '/dashboards/inventory/agents') { sendJson(res, 200, await inventoryAgents.get()); return }
         if (method === 'GET' && path === '/dashboards/net/trend') { sendJson(res, 200, await netTrend.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet') { sendJson(res, 200, await fleetAdapter.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet/alerts') { sendJson(res, 200, { v: SNAPSHOT_VERSION, ts: isoNow(), data: collectFleetAlerts() }); return }
@@ -3258,13 +3681,20 @@ function collectFleetHosts() {
         if (method === 'GET' && path === '/dashboards/health') { sendJson(res, 200, await healthPanel.get()); return }
         if (method === 'GET' && path === '/dashboards/widgets') {
           const store = loadWidgetStore()
-          sendJson(res, 200, { ts: new Date().toISOString(), widgets: store.widgets, revision: store.revision, source: store.exists ? 'store' : 'default' })
+          sendJson(res, 200, {
+            ts: new Date().toISOString(),
+            widgets: loadEffectiveWidgets(),
+            revision: store.revision,
+            source: store.exists ? 'store' : 'default',
+            registered: widgetRegistry.status().count,
+          })
           return
         }
         if (method === 'PUT' && path === '/dashboards/widgets') {
           const body = await readJsonBody(req)
           const widgets = Array.isArray(body.widgets) ? body.widgets : (Array.isArray(body) ? body : [])
-          const saved = saveWidgets(widgets, body.revision)
+          const extraEndpoints = new Set(widgetRegistry.listWidgets().map((w) => w.endpoint))
+          const saved = saveWidgets(widgets, body.revision, extraEndpoints, widgetRegistry.listWidgets())
           if (saved.conflict) {
             sendJson(res, 409, { ok: false, error: 'revision 冲突（widget 配置已被其他写者更新）', revision: saved.revision, currentRevision: saved.currentRevision, widgets: saved.widgets })
             return
@@ -3291,6 +3721,9 @@ function collectFleetHosts() {
   ctx.on('dispose', () => {
     for (const t of timers) clearInterval(t)
     clearInterval(macosTimer)
+    // P1：注册卡动态 poller 的 timer 不在 timers 数组里，单独收
+    for (const rec of registeredPollers.values()) clearInterval(rec.timer)
+    registeredPollers.clear()
   })
 
   ctx.logger.info(`[dsh-dashboards] API mounted at /dashboards (los=${cfg.losUrl} macos=${cfg.macos.enabled} kuma=${cfg.kuma.enabled} glances=${cfg.glances.enabled})`)

@@ -26,10 +26,10 @@ DSH 看板插件：**应用级面板**（中心列 `main` 里的一块，侧栏�
 | 层 | 实现 | 判据 |
 | --- | --- | --- |
 | 顶部状态条 | `lib/summary.mjs` 的 `buildStrip()`：宿主 / 服务 / 调度 / 磁盘 / 网络，各一个词 + 一个数 + 一个状态点 | 缺数据渲染 `—` + 灰点（V2：读不到 ≠ 是 0）；时长渲染成词（V1）；负时长夹到 0 |
-| 分段 | `lib/groups.mjs` 的 `groupWidgets()`：①现在有没有事 ②机队与网络 ③用量与花费 ④本机资源 ⑤跨项目与外部输入 | **新加内置卡必须在这里登记**；未登记的按类型兜底，绝不丢卡；段内保持 store 顺序 |
+| 分段 | `lib/groups.mjs` 的 `groupWidgets()`：①现在有没有事 ②机队与网络 ③软件与 Agent ④用量与花费 ⑤本机资源 ⑥跨项目与外部输入 | **新加内置卡必须在这里登记**；未登记的按类型兜底，绝不丢卡；段内保持 store 顺序 |
 | 段展开态 | 首屏只展开第一段，其余收起；展开集合存 localStorage `dsh-dashboards:open-groups:v1` | 刷新后保持；编辑模式强制全展开（否则收起的段里点不到 ✕） |
 | 长卡折叠 | 正文 > 240px 出「展开」，底部有渐隐遮罩表示"还有下文" | 展开是本次阅读的临时动作，不写回 store |
-| 宽表跨列 | `matrix` / `surge` / `usage` 卡在段宽 ≥700px 时占两列（容器查询） | 不支持容器查询时退化成单列，不会溢出 |
+| 宽表跨列 | `matrix` / `surge` / `usage` / `table` 卡在段宽 ≥700px 时占两列（容器查询） | 不支持容器查询时退化成单列，不会溢出 |
 
 为什么不用 CSS 多列（原实现）：多列是**竖着填满再换列**，配置里第 9 张卡可能出现在第 2 张卡
 左边；换成 grid 后阅读顺序是左上→右上→下一行。代价是行高按该行最高卡对齐，所以长卡必须折叠，
@@ -42,6 +42,10 @@ GET /dashboards/status        后端健康 + widget 数（含 sanity 丢弃计�
 GET /dashboards/los/usage      GET /dashboards/los/trends   GET /dashboards/los/metrics
 GET /dashboards/los/nodes      GET /dashboards/macos        GET /dashboards/macos/history
 GET /dashboards/probe          GET /dashboards/glances      GET /dashboards/kuma
+GET /dashboards/inventory/hardware   三台设备/机型/OS/运行时长/内存/磁盘 + 实时心跳（type=table）
+GET /dashboards/inventory/services   三台 services 全量 + 每台 summary.services（type=table）
+GET /dashboards/inventory/agents     7×3 Agent 版本/授权矩阵 + DSH 插件表 + 计数（type=table）
+GET /dashboards/registry     第三方注册卡只读清单 + 拒绝原因（P1 seam）
 GET /dashboards/feed/digests  feed 采集摘要报告（scheduler-reports/feed-digest-*.md）
 GET /dashboards/egress        出网清单（每项外呼的目标/用途/凭据 + 当前开关）
 GET/PUT /dashboards/widgets   widget 配置（PUT 带 {widgets:[…], revision?}；revision 不匹配回 409）
@@ -52,6 +56,83 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 > 该端点被当成"探鉴权面"的空请求打过一次，整张探针表当场消失且无副本可恢复。现在删除前
 > 会先落 `probe-targets.json.bak-<yyyymmdd-HHMMSS>`（与 `widgets.json.bak-*` 同惯例）。
 > 判"某个插件路由是否免鉴权"请用 GET/OPTIONS，**不要**用有副作用的 PUT。
+
+### 设备与软件看板（fleet-inventory，2026-12-09）
+
+数据面**不在本插件**：dsfolder 的 `scripts/fleet-probe/` 在三台机各自 300s 产出
+`latest.json`，M1 的 `fleet-collect.sh` 汇总到 `~/.dsh/storages/dashboards/<host>/inventory/latest.json`
+（目录键固定 `Echers-Mbp` / `m3` / `win`）。本插件只读这份文件，**不 SSH、不采集、不重算 coverage**。
+
+**两个 `tables` 形状，别混用**：
+
+| 位置 | 形状 |
+|---|---|
+| 采集层 `latest.json`（dsfolder 契约） | `tables` 是**对象**：`{system:[…], agents:[…], …}`，`v` 仍为 `1`（有意变体，见采集仓 README） |
+| 本插件三个端点 `data.tables` | **数组**：`[{name,title,columns:[{key,label,align?}],rows:[{…}]}]`，供通用 `TableCard` 渲染 |
+
+**五态（都必须和"有数字"区分开）**：
+
+| 状态 | 触发 | 呈现 |
+|---|---|---|
+| `ok` | 文件可读、`v===1`、`ok:true`、`capturedAt` ≤10 分钟 | 数字 |
+| `stale` | 同上但 `capturedAt` >10 分钟 | 数字照显 + 黄点/「已过期」 |
+| `missing` | 文件不存在（该主机从未交付） | 全 `—`，不写 0 |
+| `bad-json` | 文件存在但解析失败 | 全 `—` + 红点 |
+| `incompatible-v` | `v !== 1`（契约变了） | **不渲染任何数字** |
+| `remote-not-ok` | 采集端自己写 `ok:false` | 该主机不出行（不沿用上次值） |
+
+**三张卡**（`DEFAULT_WIDGETS_VERSION` 10 → 11，已有 store 会按声明位置补齐）：
+
+| id | group | type | 端点 | 刷新 | 默认过滤 |
+|---|---|---|---|---|---|
+| `fleet-hardware` | fleet | table | `/dashboards/inventory/hardware` | 60s | —（三行：型号/OS/运行时长/内存/磁盘 + 实时 CPU/内存/磁盘/心跳） |
+| `fleet-services` | status | table | `/dashboards/inventory/services` | 60s | 只看 `key=true` 或 `status=failed`；顶部显示每台 `summary.services`；可「显示全部」 |
+| `agent-inventory` | software | table | `/dashboards/inventory/agents` | 120s | 插件表只看 `enabled`；7×3 Agent 矩阵与计数表恒显；可展开全部 |
+
+`TableCard` 的单元格是 `string | number | boolean | null`，或 `{text, status}`（`status` 走 StateDot：
+`done/warning/error/idle`）；缺值一律 `—`。`dshPlugins` 只透出 `name/version/enabled/source`，
+**不渲染本机绝对路径**（采集层的 `spec` 字段在端点里被丢弃）。
+
+### 注册 seam（P1，2026-12-09）
+
+其它插件可以把自己的卡注册进看板，**不需要改本插件**、不需要 bump `DEFAULT_WIDGETS_VERSION`：
+
+```js
+// 在插件 apply 里（可选依赖：服务不在时子 fiber 挂起，不崩也不假装成功）
+ctx.inject(['dashboards'], (c) => {
+  const res = c.get('dashboards').registerWidget({
+    plugin: 'dsh-lot2-metrics',
+    id: 'lot2-metrics',              // 全局唯一、kebab-case，不得撞内置卡
+    title: 'lot2 指标',
+    group: 'software',               // status|fleet|software|cost|local|input
+    type: 'table',                   // table|list|stat
+    endpoint: '/plugins/dsh-lot2-metrics/dashboard',  // 必须同源 /plugins/<plugin>/
+    refreshMs: 60000,                // 15s–900s
+    order: 200,
+    schemaVersion: 1,
+  })
+  if (!res.ok) ctx.logger.warn(res.error)  // 被拒原因也会进 /dashboards/status
+  c.effect(() => () => res.dispose())      // 卸载/重载即撤卡
+})
+```
+
+规则（实现见 `lib/registry.mjs`，逐条有 test）：
+
+| 校验 | 拒绝示例 |
+|---|---|
+| `endpoint` 同源且以 `/plugins/<plugin>/` 开头 | `/dashboards/fleet`、`https://…`、带 `?query` |
+| `id` 唯一且不与内置卡撞名 | 重复注册、`host-restart` |
+| `type ∈ {table,list,stat}` | `chart` |
+| `group ∈ GROUP_ORDER` | `unknown` |
+| `refreshMs ∈ [15000, 900000]` | `5000`、`'soon'` |
+
+- **合并顺序**：内置/用户 store → 注册卡。注册卡不写进 `DEFAULT_WIDGETS`；用户 store 里同 id 的条目优先，
+  用户显式删掉的注册卡记进 `removedDefaults`，不会被下一次注册复活。
+- **轮询**：每条被接受的注册生成一个动态 poller（单飞 + stale-while-revalidate），只取
+  `cfg.hostUrl + endpoint` 的同源 JSON；被拒/撤卡的端点**不轮询**。插件卸载时 timer 一并清理。
+- **可观测**：`GET /dashboards/status` 的 `registry: {count, rejected[]}` 暴露注册数与**每条拒绝原因**；
+  `GET /dashboards/registry` 返回只读清单（含 endpoint/group/order）。
+- **边界**：注册卡的数据契约由注册方拥有（本插件只呈现）；`/plugins/` 前缀同时防冒名与外链。
 
 ### 角色：`primary`（默认）与 `mirror`（2026-10-12）
 

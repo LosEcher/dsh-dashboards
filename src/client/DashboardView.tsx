@@ -25,7 +25,7 @@ const CARD_BODY_MAX = 240
 /** 展开状态记在 localStorage：刷新/换面板后不该每次重新点一遍。 */
 const OPEN_GROUPS_KEY = 'dsh-dashboards:open-groups:v1'
 /** 宽表类型给两列宽（5 列表格塞进 340px 会横向被切，实测 353→538）。 */
-const WIDE_TYPES = new Set(['matrix', 'surge', 'usage'])
+const WIDE_TYPES = new Set(['matrix', 'surge', 'usage', 'table'])
 
 function readOpenGroups(): string[] | null {
   try {
@@ -52,7 +52,7 @@ export interface WidgetConfig {
   // 与 host 侧 DEFAULT_WIDGETS 的 type 词表对齐（少一个成员，类型就名不副实；
   // esbuild 不查类型，所以这行只能靠人维持——2026-11-19 补齐 quota/usage/reconcile）。
   type: 'stat' | 'matrix' | 'chart' | 'list' | 'feed' | 'surge' | 'packy' | 'tasks' | 'disk' | 'host' | 'fleet'
-    | 'quota' | 'usage' | 'reconcile'
+    | 'quota' | 'usage' | 'reconcile' | 'table'
   endpoint: string
   title: string
   refreshMs: number
@@ -1168,6 +1168,142 @@ function ListCard({ data }: { data: unknown }) {
   )
 }
 
+/** ── 通用表卡（type 'table'，2026-12-09 设备与软件看板） ──────────────
+ * 契约（host 侧 collectInventory*）：data.tables = [{name,title,columns,rows}]，
+ * 单元格是 string | number | boolean | null，或 {text, status}（status 走 StateDot）。
+ * 缺值一律 '—'；主机三态（ok/missing/stale/error）在顶部 chips 里说清楚，
+ * **不把未采集画成 0**。services 默认只看 key/failed，插件表默认只看 enabled，
+ * 都能一键展开全部（本地状态，不写 store）。
+ */
+interface TableColumn { key: string; label: string; align?: 'left' | 'right' }
+interface TableCell { text: string; status?: string }
+interface TableRow { [key: string]: string | number | boolean | null | undefined | TableCell }
+interface TableSpec { name: string; title?: string; columns: TableColumn[]; rows: TableRow[] }
+interface HostState { host: string; hostKey: string; ok: boolean; reason?: string | null; state?: string; ageSec?: number | null }
+interface TableData { hosts?: HostState[]; summary?: unknown; tables?: TableSpec[]; error?: string }
+
+const isCell = (v: unknown): v is TableCell =>
+  !!v && typeof v === 'object' && typeof (v as TableCell).text === 'string'
+
+const dotForCell = (status?: string): StateDotState => {
+  if (status === 'done' || status === 'ok' || status === 'running') return 'done'
+  if (status === 'error' || status === 'failed') return 'error'
+  if (status === 'warning' || status === 'stale') return 'warning'
+  return 'idle'
+}
+
+const cellText = (v: TableRow[string]): string => {
+  if (v == null) return '—'
+  if (typeof v === 'boolean') return v ? '✓' : '—'
+  if (isCell(v)) return v.text
+  return String(v)
+}
+
+function HostChips({ hosts, t }: { hosts?: HostState[]; t: (k: string) => string }) {
+  if (!hosts || hosts.length === 0) return null
+  return (
+    <div className={css.pillRow}>
+      {hosts.map((h) => {
+        const text = h.ok
+          ? `${h.host} · ${fmtAgeSec(h.ageSec)}`
+          : `${h.host} · ${t(`table.reason.${h.reason ?? 'missing'}`)}`
+        const dot: StateDotState = h.ok ? (h.state === 'stale' ? 'warning' : 'done') : h.state === 'missing' ? 'idle' : 'error'
+        return (
+          <span key={h.hostKey} className={`${css.pill} ${h.ok ? css.pillDim : css.pillWarn}`} title={h.reason ?? undefined}>
+            <span className={css.rowDot}><StateDot state={dot} size={8} /></span>
+            {text}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+function ServicesSummary({ summary }: { summary?: unknown }) {
+  if (!Array.isArray(summary) || summary.length === 0) return null
+  return (
+    <div className={css.pillRow}>
+      {summary.map((s) => {
+        const row = s as { host?: string; ok?: boolean; total?: number | null; services?: { running?: number; exited?: number; failed?: number; disabled?: number; neverRun?: number } | null }
+        if (!row.ok || !row.services) return null
+        const sv = row.services
+        return (
+          <span key={row.host} className={`${css.pill} ${row.services.failed ? css.pillWarn : css.pillDim}`}>
+            {row.host} · 运行 {sv.running ?? '—'} · 失败 {sv.failed ?? '—'} · 共 {row.total ?? '—'}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+function TableCard({ data, widgetId, t }: { data: unknown; widgetId: string; t: (k: string) => string }) {
+  const [showAll, setShowAll] = useState(false)
+  if (data == null || typeof data !== 'object') return <p className={css.muted}>—</p>
+  const d = data as TableData
+  const tables = Array.isArray(d.tables) ? d.tables : []
+  if (!tables.length) return <p className={css.muted}>{t('table.empty')}</p>
+  return (
+    <div>
+      <HostChips hosts={d.hosts} t={t} />
+      {widgetId === 'fleet-services' ? <ServicesSummary summary={d.summary} /> : null}
+      {tables.map((table) => {
+        const isServices = widgetId === 'fleet-services' && table.name === 'services'
+        const isPlugins = widgetId === 'agent-inventory' && table.name === 'dsh-plugins'
+        const filtered = isServices
+          ? table.rows.filter((r) => r.key === true || r.status === 'failed')
+          : isPlugins
+            ? table.rows.filter((r) => r.enabled === true)
+            : table.rows
+        const rows = showAll || (!isServices && !isPlugins) ? table.rows : filtered
+        const canToggle = (isServices || isPlugins) && table.rows.length !== filtered.length
+        return (
+          <div key={table.name}>
+            {tables.length > 1 ? <p className={css.groupHint}>{table.title ?? table.name}</p> : null}
+            <table className={css.table}>
+              <thead>
+                <tr>
+                  {table.columns.map((c) => (
+                    <th key={c.key} className={c.align === 'right' ? css.num : undefined}>{c.label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r, i) => (
+                  <tr key={i}>
+                    {table.columns.map((c) => {
+                      const v = r[c.key]
+                      const status = c.key === 'status' && typeof v === 'string'
+                        ? v
+                        : isCell(v) ? v.status : undefined
+                      return (
+                        <td key={c.key} className={c.align === 'right' ? css.num : undefined}>
+                          {status ? <span className={css.rowDot}><StateDot state={dotForCell(status)} size={8} /></span> : null}
+                          <span className={typeof v === 'string' && c.key === 'status' ? (v === 'failed' ? css.errText : v === 'running' ? css.okText : css.muted) : undefined}>
+                            {cellText(v)}
+                          </span>
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+                {rows.length === 0 ? <tr><td colSpan={table.columns.length} className={css.muted}>{t('table.empty')}</td></tr> : null}
+              </tbody>
+            </table>
+            {canToggle ? (
+              <div className={css.cardMore}>
+                <button type="button" className={css.btnSmall} onClick={() => setShowAll((v) => !v)}>
+                  {showAll ? t('table.showKeyOnly') : t('table.showAll').replace('{n}', String(table.rows.length))}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 /** feed 采集摘要报告（host 读 ~/.dsh/scheduler-reports/feed/ 最新 N 份）。 */
 interface FeedDigest {
   file?: string
@@ -1493,6 +1629,8 @@ function WidgetCard({ widget, snap, t, editing, removing, onRemove }: {
           <DiskCard data={d} t={t} />
         ) : widget.type === 'host' ? (
           <HostRestartCard data={d} t={t} />
+        ) : widget.type === 'table' ? (
+          <TableCard data={d} widgetId={widget.id} t={t} />
         ) : (
           <p className={css.muted}>{t('noData')}</p>
         )}
