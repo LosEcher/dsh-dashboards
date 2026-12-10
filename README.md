@@ -58,8 +58,11 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 
 > `/dashboards/snapshot` 支持条件请求（2026-12-10）：ETag 只由**卡片配置 + 各 poller 的 `dataTs` +
 > error/stale/deadline 标记**计算，外层 `ts` 与 `ageSec` 这类派生字段不参与；客户端带
-> `If-None-Match`，命中回 304 并保留当前 widgets。实测连续两次请求同 ETag ⇒ 304，113 KB body
-> 不再重复传。（`fleet-hosts` 的 `dataTs` 用最新心跳样本时间，不用读取时间，否则每次轮询都“新数据”。）
+> `If-None-Match`，命中回 304 并保留当前 widgets。
+>
+> ⚠️ 这是 **best-effort，不是带宽优化**：poller 错峰刷新，15s 看板负载下实测 **12/12 都是 200（0×304）**；
+> 只有“刚刷新完立刻再请求”的静默窗口才会 304。真要把传输降下来，得做 **per-widget 增量**（客户端带
+> `id→rev`，宿主只回变化的卡），不是全局 ETag。（`fleet-hosts` 的 `dataTs` 用最新心跳样本时间，不用读取时间。）
 
 > ⚠️ `PUT /dashboards/probe-targets {targets:[]}` 是**破坏性**语义（删 store）。2026-10-12
 > 该端点被当成"探鉴权面"的空请求打过一次，整张探针表当场消失且无副本可恢复。现在删除前
@@ -96,7 +99,7 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 | id | group | type | 端点 | 刷新 | 默认过滤 |
 |---|---|---|---|---|---|
 | `fleet-hardware` | fleet | table | `/dashboards/inventory/hardware` | 60s | —（三行：型号/OS/运行时长/内存/磁盘 + 实时 CPU/内存/磁盘/心跳/当前告警） |
-| `fleet-services` | status | table | `/dashboards/inventory/services` | 60s | 只看 `key=true` 或 `status ∈ failed/inconclusive/killed`；顶部显示每台 `summary.services`；可「显示全部」 |
+| `fleet-services` | status | table | `/dashboards/inventory/services` | 60s | 只看 `key=true` 或 `status ∈ failed/inconclusive/killed`，以及 `reported` 且 `lastExitCode=2`（业务判决=判不了）；顶部显示每台 `summary.services`；可「显示全部」 |
 | `fleet-alerts` | status | table | `/dashboards/inventory/alerts` | 60s | 最近 30 条 `alerts.jsonl` 状态变化（含采样中断） |
 | `fleet-trend` | fleet | fleetTrend | `/dashboards/inventory/history` | 120s | 每台一条 CPU/内存/磁盘 24h 曲线（null 断档不直连） |
 | `agent-inventory` | software | table | `/dashboards/inventory/agents` | 120s | 插件表只看 `enabled`；7×3 Agent 矩阵与计数表恒显；可展开全部 |
@@ -106,7 +109,8 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 **不渲染本机绝对路径**（采集层的 `spec` 字段在端点里被丢弃）。
 
 2026-12-10 起，服务状态按**作业自己登记的 `exitSemantics.okCodes`** 解释（采集端实现）：
-登记过的非零是业务判决（`exited`），`2` = `inconclusive`、负数 = `killed`，未登记按 `[0]` 回落。
+登记过的非零是业务判决（`reported`），0 = `exited`；未登记的 `2` = `inconclusive`、负数 = `killed`，
+未登记按 `[0]` 回落。`reported` 不混进 `exited`——否则 attention-scan 的“2=判不了”会被读成“已退出”。
 `coverage`/`partial`/`errors[{table,kind}]` 透出到 cards：某张表没采到时表头写「未采集」，主机的
 chips 上带 `packages✗` 与「N 条采集告警」；不再把「采不到」画成空表或 0。
 

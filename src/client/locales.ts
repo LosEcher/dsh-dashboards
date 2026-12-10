@@ -144,6 +144,7 @@ export const zh = {
   // 2026-12-10 状态词表（服务/硬件/调度共用）：判不了/未知不画成失败。
   'svc.running': '运行中',
   'svc.exited': '已退出',
+  'svc.reported': '业务判决',
   'svc.failed': '失败',
   'svc.inconclusive': '判不了',
   'svc.killed': '已终止',
@@ -302,6 +303,7 @@ export const en = {
   'table.errors': '{n} collection warning(s)',
   'svc.running': 'running',
   'svc.exited': 'exited',
+  'svc.reported': 'reported',
   'svc.failed': 'failed',
   'svc.inconclusive': 'inconclusive',
   'svc.killed': 'killed',

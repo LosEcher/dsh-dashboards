@@ -172,6 +172,13 @@ test('负控⑨：夜间补丁结论过期 / 有积压', () => {
   const r = row(buildSchedulerSurfaces(backlog), '未落地补丁')
   assert.equal(r.state, 'warn')
   assert.match(r.detail, /闸门/)
+
+  // 2026-12-10：pending:null 不得被 Number(null)=0 读成“0 张未落地”绿。
+  const nullPending = baseInputs()
+  nullPending.nightlyPending = ok({ backlog: { gate: false, pending: null } }, { mtimeMs: NOW - 3600e3 })
+  const np = row(buildSchedulerSurfaces(nullPending), '未落地补丁')
+  assert.equal(np.state, 'unknown')
+  assert.equal(np.ok, false)
 })
 
 test('负控⑩：原生 schedule 过期 ⇒ 黄；治理超期 ⇒ 红', () => {

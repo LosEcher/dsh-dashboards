@@ -1289,7 +1289,7 @@ const COVERAGE_KEY: Record<string, string | null> = {
   'inventory-counts': null,
 }
 const SVC_LABEL: Record<string, string> = {
-  running: 'svc.running', exited: 'svc.exited', failed: 'svc.failed', inconclusive: 'svc.inconclusive',
+  running: 'svc.running', exited: 'svc.exited', reported: 'svc.reported', failed: 'svc.failed', inconclusive: 'svc.inconclusive',
   killed: 'svc.killed', unknown: 'svc.unknown', 'never-run': 'svc.neverRun', disabled: 'svc.disabled',
   ok: 'svc.ok', stale: 'svc.stale', missing: 'svc.missing', error: 'svc.error',
 }
@@ -1358,16 +1358,18 @@ function ServicesSummary({ summary, t }: { summary?: unknown; t: (k: string) => 
       {summary.map((s) => {
         const row = s as {
           host?: string; ok?: boolean; total?: number | null
-          services?: { running?: number; failed?: number; inconclusive?: number; killed?: number } | null
+          services?: { running?: number; exited?: number; reported?: number; failed?: number; inconclusive?: number; killed?: number } | null
         }
         if (!row.ok || !row.services) return null
         const sv = row.services
         const inc = (sv.inconclusive ?? 0) + (sv.killed ?? 0)
         const bad = (sv.failed ?? 0) + inc
+        const rep = sv.reported ?? 0
         return (
           <span key={row.host} className={`${css.pill} ${bad ? css.pillWarn : css.pillDim}`}>
             {row.host} · {t('svc.running')} {sv.running ?? '—'} · {t('svc.failed')} {sv.failed ?? '—'}
-            {inc ? ` · ${t('svc.inconclusive')} ${inc}` : ''} · {t('svc.total')} {row.total ?? '—'}
+            {inc ? ` · ${t('svc.inconclusive')} ${inc}` : ''}
+            {rep ? ` · ${t('svc.reported')} ${rep}` : ''} · {t('svc.total')} {row.total ?? '—'}
           </span>
         )
       })}
@@ -1391,7 +1393,10 @@ function TableCard({ data, widgetId, t }: { data: unknown; widgetId: string; t: 
         const isPlugins = widgetId === 'agent-inventory' && table.name === 'dsh-plugins'
         const filtered = isServices
           // 判不了/被信号终止也是“要人看一眼”的状态：不能只在 failed 时才出现在默认视图。
-          ? table.rows.filter((r) => r.key === true || ['failed', 'inconclusive', 'killed'].includes(String(r.status)))
+          ? table.rows.filter((r) => r.key === true
+            || ['failed', 'inconclusive', 'killed'].includes(String(r.status))
+            // 业务判决里只有 2（判不了）默认露出；drift/attention 这类 advisory 走“显示全部”。
+            || (String(r.status) === 'reported' && Number(r.lastExitCode) === 2))
           : isPlugins
             ? table.rows.filter((r) => r.enabled === true)
             : table.rows
