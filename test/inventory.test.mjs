@@ -200,6 +200,53 @@ test('services：summary.services 三态计数来自采集端，不在插件里�
   })
 })
 
+test('降级文档（capturedAt:null）⇒ remote-not-ok + ageSec null（不是 1970）', () => {
+  withRoot((root) => {
+    writeHost(root, 'm3', {
+      v: 1, hostKey: 'm3', host: 'm3', platform: 'darwin',
+      capturedAt: null, capturedAtEpoch: null, degradedAt: '2026-12-10T06:00:00Z',
+      ok: false, partial: true,
+      coverage: { system: false, agents: false, packages: false, dshPlugins: false, mcpServers: false, skills: false, services: false, ports: false },
+      summary: null,
+      tables: { system: [], agents: [], packages: [], dshPlugins: [], mcpServers: [], skills: [], services: [], ports: [] },
+      errors: [{ table: '*', kind: 'degraded', msg: '/Users/someone/secret/path' }],
+    })
+    const inv = readInventoryHost('m3')
+    assert.equal(inv.ok, false)
+    assert.equal(inv.reason, 'remote-not-ok')
+    assert.equal(inv.ageSec, null)
+    assert.equal(inv.stale, true)
+    // errors 只透出 {table,kind}，不把 msg（可能含路径）送进 UI
+    assert.deepEqual(inv.errors, [{ table: '*', kind: 'degraded' }])
+  })
+})
+
+test('v1 但缺 tables/summary ⇒ bad-shape（不是“三行都空”）', () => {
+  withRoot((root) => {
+    const doc = makeDoc('m3')
+    doc.tables = null
+    writeHost(root, 'm3', doc)
+    const inv = readInventoryHost('m3')
+    assert.equal(inv.ok, false)
+    assert.equal(inv.reason, 'bad-shape')
+  })
+})
+
+test('coverage=false + errors 透传：部分行仍保留，缺口可见', () => {
+  withRoot((root) => {
+    const doc = makeDoc('m3', { partial: true })
+    doc.coverage.packages = false
+    doc.errors = [{ table: 'packages', kind: 'bad-json', msg: '/abs/path' }]
+    writeHost(root, 'm3', doc)
+    const d = collectInventoryServices()
+    const host = d.hosts.find((h) => h.hostKey === 'm3')
+    assert.equal(host.coverage.packages, false)
+    assert.equal(host.partial, true)
+    assert.deepEqual(host.errors, [{ table: 'packages', kind: 'bad-json' }])
+    assert.equal(d.tables[0].rows.filter((r) => r.hostKey === 'm3').length, 3)
+  })
+})
+
 test('agents：7×3 矩阵、M1 插件表只保留 source 类型、计数表三行', () => {
   withRoot((root) => {
     for (const h of HOSTS) writeHost(root, h, makeDoc(h))

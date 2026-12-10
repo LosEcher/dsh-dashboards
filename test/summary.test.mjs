@@ -69,6 +69,17 @@ test('scheduler：真坏与降级分开染色（2/6 里含一个真坏 ⇒ 红�
   const soft = schedulerFact({ results: [{ ok: true }, { ok: false, degraded: true }] })
   assert.equal(soft.state, 'warning')
   assert.equal(schedulerFact({ results: [] }), null)
+
+  // 2026-12-10：判不了（unknown）单独一档灰，不并进红/黄。
+  const gray = schedulerFact({ results: [{ state: 'ok', ok: true }, { state: 'unknown', ok: false, degraded: true }] })
+  assert.equal(gray.state, 'idle')
+  assert.match(gray.hint, /判不了 1/)
+  assert.equal(gray.value, '1/2')
+
+  const mixed = schedulerFact({ results: [{ state: 'error', ok: false }, { state: 'unknown', ok: false, degraded: true }] })
+  assert.equal(mixed.state, 'error')
+  assert.match(mixed.hint, /坏 1/)
+  assert.match(mixed.hint, /判不了 1/)
 })
 
 test('disk：critical 红、warn 黄、口径降级也黄、没数就 —', () => {

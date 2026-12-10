@@ -25,7 +25,7 @@
 
 import Schema from '@deepseek-ai/schemastery'
 import { execFile } from 'node:child_process'
-import { readFileSync, mkdirSync, writeFileSync, existsSync, readdirSync, rmSync, appendFileSync, renameSync, copyFileSync, accessSync, constants as fsConstants } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync, existsSync, readdirSync, rmSync, appendFileSync, renameSync, copyFileSync, accessSync, statSync, constants as fsConstants } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { homedir, hostname } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -278,7 +278,9 @@ const DEFAULT_TARGETS = [
   { name: 'los-gateway', url: 'http://127.0.0.1:8080' },
   { name: 'los-otel', port: 4318 },
   // 示例目标（可经 /dashboards/probe-targets 编辑增删；本机服务默认，远程/内部服务按部署配置）
-  { name: 'local-agent', port: 10086 },
+  // 2026-12-10：原示例是 local-agent:10086（herdr/kimi 旧桥），已久无监听 ⇒ 只在“重置为默认”
+  // 时才会复活一个永久红点。换成始终在听的访问网关端口。
+  { name: 'dsh-access-gate', port: 3088 },
 ]
 
 const DEFAULT_WIDGETS = [
@@ -2309,6 +2311,26 @@ function sendJson(res, status, json) {
   res.end(JSON.stringify(json))
 }
 
+/**
+ * 读原始 body，带硬上限。跨宿主反代（mirror）与写路由不能用无界 `chunks.push`
+ * —— 否则一个超大请求就能把宿主内存顶起来（2026-12-10 codex 评审指出）。
+ * @returns {Promise<{buf:Buffer, tooLarge:boolean}>}
+ */
+function readRawBodyLimited(req, limit = 64 * 1024) {
+  return new Promise((resolve) => {
+    const chunks = []
+    let size = 0
+    let tooLarge = false
+    req.on('data', (c) => {
+      size += c.length
+      if (size > limit) { tooLarge = true; return }
+      chunks.push(c)
+    })
+    req.on('end', () => resolve({ buf: Buffer.concat(chunks), tooLarge }))
+    req.on('error', () => resolve({ buf: Buffer.concat(chunks), tooLarge }))
+  })
+}
+
 /** 插件版本（/plugins/<id>/status 约定用；读 package.json，失败返回 null）。 */
 function readPluginVersion() {
   try {
@@ -2328,13 +2350,6 @@ function readPluginVersion() {
 function registerMirror(ctx, cfg) {
   const upstream = cfg.upstreamUrl
   const stats = { proxied: 0, failed: 0, lastError: null, lastAt: null }
-
-  const readRawBody = (req) => new Promise((resolve) => {
-    const chunks = []
-    req.on('data', (c) => chunks.push(c))
-    req.on('end', () => resolve(Buffer.concat(chunks)))
-    req.on('error', () => resolve(Buffer.alloc(0)))
-  })
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -2371,7 +2386,12 @@ function registerMirror(ctx, cfg) {
         if (typeof v === 'string') headers[key] = v
       }
       const init = { method, headers, signal: AbortSignal.timeout(cfg.upstreamTimeoutMs) }
-      if (method !== 'GET' && method !== 'HEAD') init.body = await readRawBody(req)
+      if (method !== 'GET' && method !== 'HEAD') {
+        // 有界：反代不是任意大小的写通道（PUT widgets 实测 ~3KB）。
+        const raw = await readRawBodyLimited(req, 64 * 1024)
+        if (raw.tooLarge) { sendJson(res, 413, { ok: false, error: '请求体超过 64KB' }); return }
+        init.body = raw.buf
+      }
       try {
         const r = await fetch(target, init)
         const buf = Buffer.from(await r.arrayBuffer())
@@ -2421,7 +2441,10 @@ function dashboardsRoot() {
   return process.env.DSH_DASHBOARDS_STORAGE_ROOT || join(HOME, 'storages/dashboards')
 }
 function tsMs(ts) {
-  const n = new Date(ts).getTime()
+  // 2026-12-10 修：`new Date(null).getTime()` 是 0（1970），不是 NaN ⇒ 降级文档的
+  // capturedAt:null 会被算成“5 万天前”。缺值必须先返回 null（V2：缺≠1970）。
+  if (ts == null || ts === '') return null
+  const n = Date.parse(String(ts))
   return Number.isFinite(n) ? n : null
 }
 function fmtAgeSec(sec) {
@@ -2446,6 +2469,13 @@ function fmtUptime(sec) {
 function pctText(v) {
   if (v == null || !Number.isFinite(Number(v))) return null
   return `${Number(v).toFixed(1)}%`
+}
+
+/** errors 只透出 {table,kind}：msg 可能含绝对路径/命令输出，渲染层不需要。 */
+function sanitizeErrors(doc) {
+  return Array.isArray(doc?.errors)
+    ? doc.errors.slice(0, 10).map((e) => ({ table: String(e?.table ?? ''), kind: String(e?.kind ?? '') }))
+    : []
 }
 
 /**
@@ -2482,6 +2512,28 @@ export function readInventoryHost(hostKey, nowMs = Date.now()) {
   if (!doc || typeof doc !== 'object' || doc.v !== 1) {
     return { ...base, reason: 'incompatible-v', v: doc && typeof doc === 'object' ? doc.v ?? null : null }
   }
+  // 采集端自己说 ok:false（含 fleet-collect 写的降级文档）⇒ 不沿用数字，也不要求 envelope。
+  if (doc.ok === false) {
+    return {
+      ...base,
+      host: typeof doc.host === 'string' && doc.host ? doc.host : hostKey,
+      label: typeof doc.host === 'string' && doc.host ? doc.host : hostKey,
+      capturedAt: typeof doc.capturedAt === 'string' ? doc.capturedAt : null,
+      stale: true,
+      coverage: doc.coverage ?? null,
+      partial: doc.partial === true,
+      errors: sanitizeErrors(doc),
+      doc,
+      ok: false,
+      reason: 'remote-not-ok',
+    }
+  }
+  // 形状校验：v1 + ok:true 但没有 tables/summary 的文档不能当“三行都空”渲染（那是缺数据不是没有）。
+  if (!doc.tables || typeof doc.tables !== 'object' || Array.isArray(doc.tables)
+    || !doc.summary || typeof doc.summary !== 'object' || Array.isArray(doc.summary)
+    || !Array.isArray(doc.tables.system)) {
+    return { ...base, host: doc.host ?? hostKey, label: doc.host ?? hostKey, reason: 'bad-shape' }
+  }
   const system = Array.isArray(doc.tables?.system) ? doc.tables.system[0] ?? null : null
   const label = typeof doc.host === 'string' && doc.host ? doc.host : system?.hostname || hostKey
   const capturedAt = typeof doc.capturedAt === 'string' ? doc.capturedAt : null
@@ -2496,10 +2548,11 @@ export function readInventoryHost(hostKey, nowMs = Date.now()) {
     ageSec,
     stale,
     coverage: doc.coverage ?? null,
+    partial: doc.partial === true,
+    errors: sanitizeErrors(doc),
     doc,
-    ok: doc.ok !== false,
+    ok: true,
   }
-  if (doc.ok === false) return { ...common, ok: false, reason: 'remote-not-ok' }
   return common
 }
 
@@ -2519,6 +2572,8 @@ function hostStates(list) {
     ageSec: h.ageSec,
     capturedAt: h.capturedAt,
     coverage: h.coverage,
+    partial: h.partial === true,
+    errors: h.errors ?? [],
   }))
 }
 
@@ -3177,12 +3232,26 @@ function collectSchedulerSurfaces() {
     try {
       if (!existsSync(file)) return { ok: false, error: `缺文件 ${file}` }
       const out = []
+      let lastBad = null
       for (const line of readFileSync(file, 'utf8').split('\n')) {
         if (!line.trim()) continue
-        try { out.push(JSON.parse(line)) } catch { /* 坏行只跳过该行；末行若坏会自然落到"判不了" */ }
+        try {
+          out.push(JSON.parse(line))
+          lastBad = null
+        } catch {
+          // 末行坏 ⇒ 不能沿用上一条（可能是绿）当结论；必须在卡片上显示判不了。
+          lastBad = line.slice(0, 120)
+        }
       }
+      if (lastBad !== null) return { ok: false, error: `台账末行解析失败（${lastBad}）` }
       return { ok: true, data: out }
     } catch (e) { return { ok: false, error: `读取失败 ${file}: ${e.message}` } }
+  }
+  /** 读 JSON 并带上 mtime，供“每日结论是否过期”判据（nightly-pending）。 */
+  const tryJsonWithMtime = (file) => {
+    const r = tryJson(file)
+    if (!r.ok) return r
+    try { return { ...r, mtimeMs: statSync(file).mtimeMs } } catch { return r }
   }
   const dsfolder = process.env.DASHBOARDS_DSFOLDER || join(homedir(), 'syncfolder/project/dsfolder')
   // 治理快照：取最新一份（governance-cases.mjs report --json --out 写）
@@ -3191,13 +3260,13 @@ function collectSchedulerSurfaces() {
     const govFile = join(root, '.dsh/governance/summary.json')
     governance = tryJson(govFile)
   } catch (e) { governance = { ok: false, error: String(e.message ?? e) } }
-  // 夜间提醒状态：取最新一份 nightly-pending-*.json
+  // 夜间提醒状态：取最新一份 nightly-pending-*.json（带 mtime：结论也会过期）
   let nightlyPending = { ok: false, error: '缺 nightly-pending 状态' }
   try {
     const dir = join(root, '.dsh/scheduler-reports')
     if (existsSync(dir)) {
       const files = readdirSync(dir).filter((n) => /^nightly-pending-\d{8}\.json$/.test(n)).sort()
-      if (files.length) nightlyPending = tryJson(join(dir, files[files.length - 1]))
+      if (files.length) nightlyPending = tryJsonWithMtime(join(dir, files[files.length - 1]))
       else nightlyPending = { ok: false, error: '目录里没有 nightly-pending-*.json' }
     }
   } catch (e) { nightlyPending = { ok: false, error: String(e.message ?? e) } }
@@ -3205,6 +3274,9 @@ function collectSchedulerSurfaces() {
   return buildSchedulerSurfaces({
     now: Date.now(),
     jobs: tryJson(join(root, '.dsh/storages/dsh-scheduler/jobs.json')),
+    // daily-obs（07:45）落的现成结论：launchd 注册门禁 + 作业活性 + 自动化作业红榜。
+    // 以前这张卡只比较 registry.count 与 jobs.length（同源自证），与这两份结论互相矛盾。
+    schedulerStatus: tryJson(join(dsfolder, 'SCHEDULER-STATUS.json')),
     registry: tryJson(join(dsfolder, '.scheduler/registry.json')),
     schedule: tryJson(join(root, '.dsh/storages/schedule.json')),
     nightlyPending,
@@ -3567,6 +3639,46 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
       })
     },
   }), 'dsh-dashboards: route /plugins/dsh-dashboards/status')
+
+  // GUI（mirror）上的“重启宿主”按钮：卡片数据来自 web 宿主，动作也必须打到同一个宿主。
+  // 客户端改调这里；primary 再转发给 cfg.hostUrl。exact 路由优先于 /dashboards prefix
+  // （webserver 先查 exact 表），因此不会被 prefix 吞掉；mirror 由 prefix 原样反代到 primary。
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/dashboards/host-restart/request',
+    handler: async (req, res) => {
+      touchActivity()
+      if ((req.method ?? 'GET') !== 'POST') {
+        res.writeHead(405, { Allow: 'POST', 'Cache-Control': 'no-store' })
+        res.end()
+        return
+      }
+      const { buf, tooLarge } = await readRawBodyLimited(req, 4096)
+      if (tooLarge) { sendJson(res, 413, { ok: false, error: '请求体超过 4KB' }); return }
+      if (req.headers['x-dsh-host-restart'] !== '1') {
+        sendJson(res, 403, { ok: false, code: 'missing-marker', reason: 'send the x-dsh-host-restart: 1 header (cross-site pages cannot)' })
+        return
+      }
+      const target = `${String(cfg.hostUrl).replace(/\/+$/, '')}/host-restart/request`
+      try {
+        const upstream = await fetch(target, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-dsh-host-restart': '1' },
+          body: buf,
+          redirect: 'error',
+          signal: AbortSignal.timeout(8000),
+        })
+        const text = await upstream.text()
+        res.writeHead(upstream.status, {
+          'Content-Type': upstream.headers.get('content-type') ?? 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        })
+        res.end(text)
+      } catch (e) {
+        sendJson(res, 502, { ok: false, error: '宿主重启能力不可达', detail: String(e?.message ?? e) })
+      }
+    },
+  }), 'dsh-dashboards: route POST /dashboards/host-restart/request')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
