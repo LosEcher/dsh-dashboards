@@ -45,6 +45,7 @@ GET /dashboards/probe          GET /dashboards/glances      GET /dashboards/kuma
 GET /dashboards/inventory/hardware   三台设备/机型/OS/运行时长/内存/磁盘 + 实时心跳（type=table）
 GET /dashboards/inventory/services   三台 services + 每台 summary.services（type=table）
 GET /dashboards/inventory/agents     7×3 Agent 版本/授权矩阵 + DSH 插件表 + 计数（type=table）
+GET /dashboards/inventory/alerts     alerts.jsonl 最近 30 条状态变化（只读；不重算阈值）
 GET /dashboards/host-restart         宿主状态（同源回环读 dsh-web-host-restart）
 POST /dashboards/host-restart/request 重启请求（转发到 hostUrl；必须带 x-dsh-host-restart: 1，body ≤4KB）
 GET /dashboards/registry     第三方注册卡只读清单 + 拒绝原因（P1 seam）
@@ -84,12 +85,13 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 | `bad-shape` | v1 + ok:true 但缺 `tables/summary` | 全 `—` + 红点（采集端契约坏了） |
 | `remote-not-ok` | 采集端自己写 `ok:false` | 该主机不出行（不沿用上次值） |
 
-**三张卡**（`DEFAULT_WIDGETS_VERSION` 10 → 11，已有 store 会按声明位置补齐）：
+**四张卡**（`DEFAULT_WIDGETS_VERSION` 10 → 11 → 12，已有 store 会按声明位置补齐）：
 
 | id | group | type | 端点 | 刷新 | 默认过滤 |
 |---|---|---|---|---|---|
-| `fleet-hardware` | fleet | table | `/dashboards/inventory/hardware` | 60s | —（三行：型号/OS/运行时长/内存/磁盘 + 实时 CPU/内存/磁盘/心跳） |
+| `fleet-hardware` | fleet | table | `/dashboards/inventory/hardware` | 60s | —（三行：型号/OS/运行时长/内存/磁盘 + 实时 CPU/内存/磁盘/心跳/当前告警） |
 | `fleet-services` | status | table | `/dashboards/inventory/services` | 60s | 只看 `key=true` 或 `status ∈ failed/inconclusive/killed`；顶部显示每台 `summary.services`；可「显示全部」 |
+| `fleet-alerts` | status | table | `/dashboards/inventory/alerts` | 60s | 最近 30 条 `alerts.jsonl` 状态变化（含采样中断） |
 | `agent-inventory` | software | table | `/dashboards/inventory/agents` | 120s | 插件表只看 `enabled`；7×3 Agent 矩阵与计数表恒显；可展开全部 |
 
 `TableCard` 的单元格是 `string | number | boolean | null`，或 `{text, status}`（`status` 走 StateDot：
@@ -104,6 +106,10 @@ chips 上带 `packages✗` 与「N 条采集告警」；不再把「采不到」
 `fleet-services` 另有「上次运行 / 次数」两列（2026-12-10 P1）：Windows 用计划任务的
 `LastRunTime/NextRunTime`，macOS 只有 `runs`（`launchctl print` 累计次数，没有时间），缺值一律 `—`。
 没有时间的“失败”分不清 2 分钟前还是 20 天前（实测 win 的 `dsh_k3` 是 2026-08-16 的旧失败）。
+
+设备告警这两个面都只**消费** `fleetAlertTimer` 的现成产物，不新建 threshold/timer：
+- `fleet-hardware` 的「告警」列读每台 `alert-state.json` 的最后判定（状态文件 >10min ⇒ 判不了）；
+- `fleet-alerts` 读 `alerts.jsonl` 最近 30 条变化（缺文件 = 还没发生过告警，空表不是故障）。
 
 ### 调度面（2026-12-10 改版）
 

@@ -7,6 +7,8 @@ import {
   collectInventoryHardware,
   collectInventoryServices,
   collectInventoryAgents,
+  collectInventoryAlerts,
+  alertCellFor,
   readInventoryHost,
 } from '../index.mjs'
 
@@ -354,5 +356,48 @@ test('全部缺失：三行都是 missing，绝不出现 0', () => {
       assert.equal(r.mem, null)
     }
     assert.deepEqual(collectInventoryServices().tables[0].rows, [])
+  })
+})
+
+test('告警台账：只读最近变化 + resume，坏行跳过；缺文件=空表', () => {
+  withRoot((root) => {
+    writeFileSync(join(root, 'alerts.jsonl'), [
+      JSON.stringify({ ts: '2026-12-10T06:00:00Z', host: 'm3', changes: [{ metric: 'diskUsedPct', from: 'warn', to: 'critical', value: 94 }] }),
+      'not-json',
+      JSON.stringify({ ts: '2026-12-10T07:00:00Z', host: 'win', changes: [], resume: { gapSec: 430 } }),
+    ].join('\n') + '\n')
+    const rows = collectInventoryAlerts().tables[0].rows
+    assert.equal(rows.length, 2)
+    assert.equal(rows[0].host, 'win')
+    assert.equal(rows[0].metric, '采样中断')
+    assert.equal(rows[1].metric, '磁盘')
+    assert.equal(rows[1].to, 'critical')
+  })
+  withRoot(() => {
+    assert.deepEqual(collectInventoryAlerts().tables[0].rows, [])
+  })
+})
+
+test('当前告警：critical 红、状态过期判不了、缺文件 —', () => {
+  withRoot((root) => {
+    const dir = join(root, 'm3')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'alert-state.json'), JSON.stringify({
+      ts: new Date().toISOString(),
+      states: { cpuUsedPct: { state: 'ok', value: 4 }, diskUsedPct: { state: 'critical', value: 94 } },
+    }))
+    const cell = alertCellFor('m3')
+    assert.equal(cell.status, 'error')
+    assert.match(cell.text, /磁盘 94/)
+
+    writeFileSync(join(dir, 'alert-state.json'), JSON.stringify({
+      ts: new Date(Date.now() - 3600e3).toISOString(),
+      states: { diskUsedPct: { state: 'critical', value: 94 } },
+    }))
+    const stale = alertCellFor('m3')
+    assert.equal(stale.status, 'idle')
+    assert.match(stale.text, /过期/)
+
+    assert.equal(alertCellFor('nope').text, '—')
   })
 })

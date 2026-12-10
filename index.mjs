@@ -38,7 +38,7 @@ import { createWidgetRegistry } from './lib/registry.mjs'
 // 抛 ReferenceError，被两处 try/catch 吞掉 => history-min/hour 自 9-19 起从未写成功。
 import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory, writeJsonAtomic, SNAPSHOT_VERSION } from './lib/safety.mjs'
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
-import { buildSchedulerSurfaces } from './lib/scheduler-surfaces.mjs'
+import { buildSchedulerSurfaces, fmtLocal } from './lib/scheduler-surfaces.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
 // 服务/主机的“多久以前”与客户端同一套词（V1：不渲染裸时间戳）。
 import { ago as agoWord } from './lib/format.mjs'
@@ -249,6 +249,7 @@ const ALLOWED_ENDPOINTS = new Set([
   '/dashboards/inventory/hardware',
   '/dashboards/inventory/services',
   '/dashboards/inventory/agents',
+  '/dashboards/inventory/alerts',
 ])
 
 /** superagent 调度快照（dsfolder 的 superagent-status --snapshot 每轮原子写入）。 */
@@ -307,6 +308,9 @@ const DEFAULT_WIDGETS = [
   { id: 'svc-probe', type: 'list', endpoint: '/dashboards/probe', title: '关键服务', refreshMs: 30000 },
   { id: 'kuma-status', type: 'list', endpoint: '/dashboards/kuma', title: '服务状态', refreshMs: 30000 },
   { id: 'fleet-services', type: 'table', endpoint: '/dashboards/inventory/services', title: '设备服务', refreshMs: 60000 },
+  // 设备告警（2026-12-10 P1）：alerts.jsonl 已经由 fleetAlertTimer 每 60s 落账，但此前没有任何
+  // 消费者——183 条变化只有 curl 看得到。这张卡只读台账（不重算阈值、不新建 timer）。
+  { id: 'fleet-alerts', type: 'table', endpoint: '/dashboards/inventory/alerts', title: '设备告警', refreshMs: 60000 },
   { id: 'feed-digests', type: 'feed', endpoint: '/dashboards/feed/digests', title: 'feed 采集摘要', refreshMs: 60000 },
   { id: 'surge-ai-rep', type: 'surge', endpoint: '/dashboards/surge/ai-reputation', title: 'Surge 节点信誉', refreshMs: 30000 },
   { id: 'surge-packy', type: 'packy', endpoint: '/dashboards/surge/packy', title: 'PackyCode 出口', refreshMs: 60000 },
@@ -2169,8 +2173,9 @@ function round2(n) { return Math.round(n * 100) / 100 }
 // 2026-10-25：4 → 5，新增 net-summary / net-trend 两张内置卡（A 批）。
 // 2026-10-26：5 → 6，新增 host-restart（宿主重启卡）。
 // 2026-12-09：10 → 11，新增 fleet-hardware / fleet-services / agent-inventory 三张 table 卡。
+// 2026-12-10：11 → 12，新增 fleet-alerts（alerts.jsonl 的消费者）。
 // 同一个坑第三次提醒：store 存在即完全取代 DEFAULT_WIDGETS，不 bump ⇒ 对已有安装静默不可见。
-const DEFAULT_WIDGETS_VERSION = 11
+const DEFAULT_WIDGETS_VERSION = 12
 
 /**
  * Merge newly added built-in widgets into an existing store **at their declared
@@ -2626,6 +2631,42 @@ function hostStates(list) {
 }
 
 /** hardware：三台 system + 现有心跳样本的实时负载/CPU/内存/磁盘/心跳。 */
+const ALERT_METRICS = { cpuUsedPct: 'CPU', memUsedPct: '内存', diskUsedPct: '磁盘' }
+const ALERT_RANK = { ok: 0, unknown: 1, warn: 2, critical: 3 }
+
+/** 每台机 alert-state.json 的最后一次判定（fleetAlertTimer 每 60s 写）；读不到返回 null。 */
+export function readAlertState(hostKey) {
+  try {
+    return JSON.parse(readFileSync(join(dashboardsRoot(), hostKey, 'alert-state.json'), 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 当前告警 → TableCell（不重算阈值，只读现成判定）。
+ * 状态文件本身过期（>10min）⇒ 判不了，不拿旧判定当“正常”。
+ */
+export function alertCellFor(hostKey, nowMs = Date.now()) {
+  const st = readAlertState(hostKey)
+  if (!st || !st.states || typeof st.states !== 'object') return { text: '—', status: 'idle' }
+  const asOf = Date.parse(String(st.ts ?? ''))
+  if (!Number.isFinite(asOf) || nowMs - asOf > INVENTORY_STALE_MS) return { text: '判不了（告警状态过期）', status: 'idle' }
+  let worst = 'ok'
+  let worstKeys = []
+  for (const [key, v] of Object.entries(st.states)) {
+    const s = typeof v?.state === 'string' ? v.state : 'unknown'
+    if ((ALERT_RANK[s] ?? 1) > (ALERT_RANK[worst] ?? 0)) { worst = s; worstKeys = [key] }
+    else if (s === worst) worstKeys.push(key)
+  }
+  if (worst === 'ok') return { text: '正常', status: 'done' }
+  const values = worstKeys.map((k) => `${ALERT_METRICS[k] ?? k} ${st.states[k]?.value ?? '—'}`).join('、')
+  return {
+    text: `${worst === 'critical' ? '严重' : worst === 'warn' ? '警告' : '判不了'}：${values}`,
+    status: worst === 'critical' ? 'error' : worst === 'warn' ? 'warning' : 'idle',
+  }
+}
+
 export function collectInventoryHardware(nowMs = Date.now()) {
   let fleet = []
   try {
@@ -2654,6 +2695,7 @@ export function collectInventoryHardware(nowMs = Date.now()) {
       memPct: pctText(live?.memUsedPct),
       diskPct: pctText(live?.diskUsedPct),
       heartbeat: fmtAgeSec(live?.ageSec),
+      alert: alertCellFor(inv.hostKey, nowMs),
       state: hostStateOf(inv),
       reason: inv.reason,
       capturedAt: inv.capturedAt,
@@ -2677,6 +2719,7 @@ export function collectInventoryHardware(nowMs = Date.now()) {
         { key: 'memPct', label: '内存%', align: 'right' },
         { key: 'diskPct', label: '磁盘%', align: 'right' },
         { key: 'heartbeat', label: '心跳', align: 'right' },
+        { key: 'alert', label: '告警' },
         { key: 'state', label: '状态' },
       ],
       rows,
@@ -2737,6 +2780,70 @@ export function collectInventoryServices(nowMs = Date.now()) {
       rows,
     }],
   }
+}
+
+function alertsTable(rows) {
+  return {
+    name: 'alerts',
+    title: '设备告警',
+    columns: [
+      { key: 'at', label: '时间' },
+      { key: 'host', label: '设备' },
+      { key: 'metric', label: '指标' },
+      { key: 'from', label: '从' },
+      { key: 'to', label: '到' },
+      { key: 'value', label: '值', align: 'right' },
+    ],
+    rows,
+  }
+}
+
+/**
+ * 设备告警历史（2026-12-10 P1）：alerts.jsonl 的唯一写者是 fleetAlertTimer，
+ * 这里只读最近 200 行、取最近的 30 条状态变化；不重算阈值、不新建 timer。
+ * 缺文件 = 还没发生过告警（空表，不是故障）；读不了 = error。
+ */
+export function collectInventoryAlerts() {
+  let raw
+  try {
+    raw = readFileSync(join(dashboardsRoot(), 'alerts.jsonl'), 'utf8')
+  } catch (e) {
+    if (e && e.code === 'ENOENT') return { hosts: [], tables: [alertsTable([])] }
+    return { error: `读取 alerts.jsonl 失败: ${String(e?.message ?? e)}` }
+  }
+  const rows = []
+  for (const line of raw.split('\n').filter(Boolean).slice(-200)) {
+    let entry
+    try { entry = JSON.parse(line) } catch { continue }
+    const ts = Date.parse(String(entry?.ts ?? ''))
+    if (!Number.isFinite(ts)) continue
+    const at = fmtLocal(entry.ts) || String(entry.ts ?? '')
+    for (const c of Array.isArray(entry.changes) ? entry.changes : []) {
+      rows.push({
+        _ts: ts,
+        at,
+        host: entry.host ?? '?',
+        metric: ALERT_METRICS[c?.metric] ?? c?.metric ?? '?',
+        from: c?.from ?? '—',
+        to: c?.to ?? '—',
+        value: c?.value ?? null,
+      })
+    }
+    if (entry.resume) {
+      rows.push({
+        _ts: ts,
+        at,
+        host: entry.host ?? '?',
+        metric: '采样中断',
+        from: '—',
+        to: '恢复',
+        value: entry.resume.gapSec != null ? `${Math.round(Number(entry.resume.gapSec))}s` : null,
+      })
+    }
+  }
+  rows.sort((a, b) => b._ts - a._ts)
+  const capped = rows.slice(0, 30).map(({ _ts, ...rest }) => rest)
+  return { hosts: [], tables: [alertsTable(capped)] }
 }
 
 function agentCell(agent) {
@@ -3346,6 +3453,8 @@ function collectSchedulerSurfaces() {
   const inventoryHardware = makePoller({ id: 'inventory-hardware', collect: () => collectInventoryHardware(), intervalMs: 60000, timeoutMs: 5000 })
   const inventoryServices = makePoller({ id: 'inventory-services', collect: () => collectInventoryServices(), intervalMs: 60000, timeoutMs: 5000 })
   const inventoryAgents = makePoller({ id: 'inventory-agents', collect: () => collectInventoryAgents(), intervalMs: 120000, timeoutMs: 5000 })
+  // 告警台账每 60s 可能追加多行；60s 轮询足够（卡片只展示最近 30 条）。
+  const inventoryAlerts = makePoller({ id: 'inventory-alerts', collect: () => collectInventoryAlerts(), intervalMs: 60000, timeoutMs: 5000 })
 
 /** ── 设备心跳（fleet）：读各机推送/汇总到 storages/dashboards/<host>/samples/ 的样本 ──
  * 采集端是各机的廉价脚本（sysctl/vm_stat/CIM，60s 一条）；本插件只读文件、不做网络。
@@ -3485,6 +3594,7 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
     '/dashboards/inventory/hardware': inventoryHardware,
     '/dashboards/inventory/services': inventoryServices,
     '/dashboards/inventory/agents': inventoryAgents,
+    '/dashboards/inventory/alerts': inventoryAlerts,
   }
 
   // 告警判定第一阶段：每 60 秒跑一次，只写 alerts.jsonl 与 alert-state.json，不通知。
@@ -3499,6 +3609,7 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
     startPoller(inventoryHardware, 60000),
     startPoller(inventoryServices, 60000),
     startPoller(inventoryAgents, 120000),
+    startPoller(inventoryAlerts, 60000),
     startPoller(losUsage, cfg.losPollMs),
     startPoller(losTrends, Math.max(cfg.losPollMs, 120000)),
     startPoller(losMetrics, Math.max(cfg.losPollMs, 120000)),
@@ -3794,6 +3905,7 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
         if (method === 'GET' && path === '/dashboards/inventory/hardware') { sendJson(res, 200, await inventoryHardware.get()); return }
         if (method === 'GET' && path === '/dashboards/inventory/services') { sendJson(res, 200, await inventoryServices.get()); return }
         if (method === 'GET' && path === '/dashboards/inventory/agents') { sendJson(res, 200, await inventoryAgents.get()); return }
+        if (method === 'GET' && path === '/dashboards/inventory/alerts') { sendJson(res, 200, await inventoryAlerts.get()); return }
         if (method === 'GET' && path === '/dashboards/net/trend') { sendJson(res, 200, await netTrend.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet') { sendJson(res, 200, await fleetAdapter.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet/alerts') { sendJson(res, 200, { v: SNAPSHOT_VERSION, ts: isoNow(), data: collectFleetAlerts() }); return }
