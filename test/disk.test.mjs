@@ -257,6 +257,26 @@ test('formatDiskAlert: 见底告警给下一步；趋势行用 GiB 而非 pp', (
   assert.match(text, /tmutil listlocalsnapshots/)
 })
 
+// 文案契约（E_DAY_DECIMAL，2026-11-30）：正文不出现「2.8 天」这类机器读数。
+// 判据不能只写"没有小数"—— 若 humanEta 退化成返回空串/0，上面那条仍会绿。所以同时断言
+// 可读值本身（2 天 19 小时 / 9 小时），并用负向控制确认 0.4 天不会渲染成「0 天」。
+test('formatDiskAlert: 见底倒计时是人读时长，不是小数天', () => {
+  const snap = { ...healthy, availableBytes: 12 * GIB }
+  // reasons[0] 决定首行文案；projected-full 才是「约 X 后见底」那一支
+  const projected = { level: 'warn', reasons: ['projected-full'] }
+  const render = (daysToFloor) => formatDiskAlert({
+    snap, judgement: projected,
+    trend: { hours: 24, refBytes: 20 * GIB, deltaBytes: -8 * GIB, perDayBytes: -8 * GIB, daysToFloor },
+  }).join('\n')
+  const twoNorm = render(2.79)
+  assert.match(twoNorm, /约 2 天 19 小时后见底/)
+  assert.match(twoNorm, /按此速度约 2 天 19 小时到阈值/)
+  assert.doesNotMatch(twoNorm, /\d+\.\d+\s*天/)
+  const subDay = render(0.4)
+  assert.match(subDay, /约 10 小时后见底/)
+  assert.doesNotMatch(subDay, /约 0 天/)
+})
+
 test('parseLocalSnapshots：真实 tmutil 输出 → 计数 + 最新一条', () => {
   const text = [
     'Snapshots for disk /:',
