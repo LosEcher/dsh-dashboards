@@ -242,6 +242,8 @@ mirror 实例**不建任何 poller/timer、不写任何文件、不发出任何�
    并置 `stale=true`；形状变更时递增 `SNAPSHOT_VERSION` 使旧缓存失效。
 6. **出网清单化 + 逐项开关**：每一项外呼在 `lib/safety.mjs:EGRESS_FEATURES` 登记，并由
    `Config.egress.<id>=false` 单独关闭；拦断面放在最靠近 socket 的函数里（调用点判断只是省事）。
+7. **GET 的唯一写副作用是 widgetsVersion 迁移**（`revision` 守卫、幂等；版本已最新时零写入）。
+   这是刻意保留的一次性自愈，不另设迁移接口；除此之外 GET 必须只读。
 
 ```yaml
 # 逐项关闭外呼（缺省全开；关闭只停外呼，不影响读本机文件的采集）
