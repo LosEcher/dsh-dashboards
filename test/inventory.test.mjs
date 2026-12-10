@@ -232,6 +232,26 @@ test('v1 但缺 tables/summary ⇒ bad-shape（不是“三行都空”）', () 
   })
 })
 
+test('services：runs / lastRunAt 透出（macOS 只有 runs，Windows 有时间）', () => {
+  withRoot((root) => {
+    const doc = makeDoc('m3')
+    doc.tables.services[0].runs = 12
+    doc.tables.services[1].runs = 3
+    doc.tables.services[1].lastRunAt = new Date(Date.now() - 3600e3).toISOString()
+    writeHost(root, 'm3', doc)
+    const d = collectInventoryServices()
+    const a = d.tables[0].rows.find((r) => r.name === 'svc-a')
+    const b = d.tables[0].rows.find((r) => r.name === 'svc-b')
+    assert.equal(a.runs, 12)
+    assert.equal(a.lastRun, null) // launchd 没有“上次运行时间”，只给次数
+    assert.equal(b.runs, 3)
+    assert.match(b.lastRun, /小时前/)
+    const cols = d.tables[0].columns.map((c) => c.key)
+    assert.ok(cols.includes('lastRun'))
+    assert.ok(cols.includes('runs'))
+  })
+})
+
 test('coverage=false + errors 透传：部分行仍保留，缺口可见', () => {
   withRoot((root) => {
     const doc = makeDoc('m3', { partial: true })

@@ -40,6 +40,8 @@ import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeRep
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
 import { buildSchedulerSurfaces } from './lib/scheduler-surfaces.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
+// 服务/主机的“多久以前”与客户端同一套词（V1：不渲染裸时间戳）。
+import { ago as agoWord } from './lib/format.mjs'
 
 export const name = 'dsh-dashboards'
 export const inject = ['webServer']
@@ -2495,6 +2497,11 @@ function fmtAgeSec(sec) {
   if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`
   return `${(sec / 86400).toFixed(1)}d`
 }
+/** ISO → 「刚刚 / N 分钟前 / N 小时前 / N 天前」；缺值 null（渲染 —）。 */
+function fmtSince(iso) {
+  const t = tsMs(iso)
+  return t == null ? null : agoWord(t, Date.now())
+}
 function fmtG(bytes) {
   if (bytes == null || !Number.isFinite(Number(bytes))) return null
   return `${(Number(bytes) / 1024 ** 3).toFixed(1)}G`
@@ -2705,6 +2712,10 @@ export function collectInventoryServices(nowMs = Date.now()) {
         detail: svc.detail ?? null,
         key: !!svc.key,
         lastExitCode: svc.lastExitCode ?? null,
+        // P1（2026-12-10）：没有时间的“失败”分不清是 2 分钟前还是 20 天前。
+        // macOS 只有 runs（launchctl print），Windows 有 LastRunTime；缺就是 —。
+        runs: Number.isInteger(svc.runs) ? svc.runs : null,
+        lastRun: fmtSince(svc.lastRunAt),
       })
     }
   }
@@ -2719,6 +2730,8 @@ export function collectInventoryServices(nowMs = Date.now()) {
         { key: 'name', label: '服务' },
         { key: 'status', label: '状态' },
         { key: 'detail', label: '说明' },
+        { key: 'lastRun', label: '上次运行' },
+        { key: 'runs', label: '次数', align: 'right' },
         { key: 'key', label: '关键' },
       ],
       rows,

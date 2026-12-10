@@ -101,6 +101,10 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 `coverage`/`partial`/`errors[{table,kind}]` 透出到 cards：某张表没采到时表头写「未采集」，主机的
 chips 上带 `packages✗` 与「N 条采集告警」；不再把「采不到」画成空表或 0。
 
+`fleet-services` 另有「上次运行 / 次数」两列（2026-12-10 P1）：Windows 用计划任务的
+`LastRunTime/NextRunTime`，macOS 只有 `runs`（`launchctl print` 累计次数，没有时间），缺值一律 `—`。
+没有时间的“失败”分不清 2 分钟前还是 20 天前（实测 win 的 `dsh_k3` 是 2026-08-16 的旧失败）。
+
 ### 调度面（2026-12-10 改版）
 
 7 行：`dsh-scheduler` / `launchd 注册门禁` / `launchd 作业活性` / 原生 schedule / 未落地补丁 /
