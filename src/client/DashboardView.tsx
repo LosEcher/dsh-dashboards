@@ -54,7 +54,7 @@ export interface WidgetConfig {
   // 与 host 侧 DEFAULT_WIDGETS 的 type 词表对齐（少一个成员，类型就名不副实；
   // esbuild 不查类型，所以这行只能靠人维持——2026-11-19 补齐 quota/usage/reconcile）。
   type: 'stat' | 'matrix' | 'chart' | 'list' | 'feed' | 'surge' | 'packy' | 'tasks' | 'disk' | 'host' | 'fleet'
-    | 'quota' | 'usage' | 'reconcile' | 'table'
+    | 'quota' | 'usage' | 'reconcile' | 'table' | 'fleetTrend'
   endpoint: string
   title: string
   refreshMs: number
@@ -643,11 +643,11 @@ function NodeMatrix({ data, t }: { data: unknown; t: (k: string) => string }) {
   )
 }
 
-function Sparkline({ series }: { series: { name: string; color: string; unit?: 'ms' | 'raw'; values: (number | null)[] }[] }) {
+function Sparkline({ series }: { series: { name: string; color: string; unit?: 'ms' | 'raw' | 'pct'; values: (number | null)[] }[] }) {
   const W = 300
   const H = 56
   const P = 3
-  const fmt = (v: number, unit?: 'ms' | 'raw') => (unit === 'ms' ? fmtDur(v) : v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(1))
+  const fmt = (v: number, unit?: 'ms' | 'raw' | 'pct') => (unit === 'ms' ? fmtDur(v) : unit === 'pct' ? `${v.toFixed(0)}%` : v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(1))
   const paths = series.map((s) => {
     const vals = s.values
     const nums = vals.filter((v): v is number => v != null)
@@ -1206,6 +1206,52 @@ function ListCard({ data, t }: { data: unknown; t: (k: string) => string }) {
   )
 }
 
+interface FleetTrendPoint {
+  ts?: string
+  cpu?: number | null
+  mem?: number | null
+  disk?: number | null
+  load?: number | null
+}
+interface FleetTrendHost {
+  host?: string
+  hostKey?: string
+  platform?: string | null
+  points?: (FleetTrendPoint | null)[]
+  gaps?: number
+  samples?: number
+}
+
+/** 远端 24h 趋势（type 'fleetTrend'，2026-12-10）：每台一条 CPU/内存/磁盘 曲线（都是 0-100%）。 */
+function FleetTrendCard({ data }: { data: unknown }) {
+  const d = data as { hosts?: FleetTrendHost[]; bucketMs?: number } | null
+  const hosts = d?.hosts ?? []
+  if (!hosts.length) return <p className={css.muted}>—</p>
+  const colors = ['var(--dsw-alias-brand-primary)', 'var(--dsw-alias-state-warn-primary)', 'var(--dsw-alias-state-success-primary)']
+  return (
+    <div>
+      {hosts.map((h) => {
+        const pts = h.points ?? []
+        const real = pts.filter(Boolean).length
+        if (real === 0) return <p key={h.hostKey ?? h.host} className={css.muted}>{h.host ?? h.hostKey} · 24h 无样本</p>
+        const series = [
+          { name: 'CPU', color: colors[0], unit: 'pct' as const, values: pts.map((p) => p?.cpu ?? null) },
+          { name: '内存', color: colors[1], unit: 'pct' as const, values: pts.map((p) => p?.mem ?? null) },
+          { name: '磁盘', color: colors[2], unit: 'pct' as const, values: pts.map((p) => p?.disk ?? null) },
+        ]
+        return (
+          <div key={h.hostKey ?? h.host}>
+            <p className={css.groupHint}>
+              {h.host ?? h.hostKey} · {h.samples ?? 0} 样本{(h.gaps ?? 0) > 0 ? ` · 断档 ${h.gaps}` : ''}
+            </p>
+            <Sparkline series={series} />
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 /** ── 通用表卡（type 'table'，2026-12-09 设备与软件看板） ──────────────
  * 契约（host 侧 collectInventory*）：data.tables = [{name,title,columns,rows}]，
  * 单元格是 string | number | boolean | null，或 {text, status}（status 走 StateDot）。
@@ -1723,6 +1769,8 @@ function WidgetCard({ widget, snap, t, editing, removing, onRemove }: {
               <NodeMatrix data={d} t={t} />
             ) : widget.type === 'fleet' ? (
               <FleetTable data={d} />
+            ) : widget.type === 'fleetTrend' ? (
+              <FleetTrendCard data={d} />
             ) : widget.type === 'chart' ? (
               <TrendChart data={d} t={t} />
             ) : widget.type === 'list' ? (

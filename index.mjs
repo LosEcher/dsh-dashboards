@@ -40,6 +40,7 @@ import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeRep
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
 import { buildSchedulerSurfaces, fmtLocal } from './lib/scheduler-surfaces.mjs'
 import { snapshotEtag } from './lib/etag.mjs'
+import { aggregateSamples } from './lib/fleet-history.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
 // 服务/主机的“多久以前”与客户端同一套词（V1：不渲染裸时间戳）。
 import { ago as agoWord } from './lib/format.mjs'
@@ -251,6 +252,7 @@ const ALLOWED_ENDPOINTS = new Set([
   '/dashboards/inventory/services',
   '/dashboards/inventory/agents',
   '/dashboards/inventory/alerts',
+  '/dashboards/inventory/history',
 ])
 
 /** superagent 调度快照（dsfolder 的 superagent-status --snapshot 每轮原子写入）。 */
@@ -312,6 +314,8 @@ const DEFAULT_WIDGETS = [
   // 设备告警（2026-12-10 P1）：alerts.jsonl 已经由 fleetAlertTimer 每 60s 落账，但此前没有任何
   // 消费者——183 条变化只有 curl 看得到。这张卡只读台账（不重算阈值、不新建 timer）。
   { id: 'fleet-alerts', type: 'table', endpoint: '/dashboards/inventory/alerts', title: '设备告警', refreshMs: 60000 },
+  // 远端 24h 趋势（2026-12-10 P1）：只读 samples/*.jsonl，回答“在变坏还是抖动”。
+  { id: 'fleet-trend', type: 'fleetTrend', endpoint: '/dashboards/inventory/history', title: '设备 24h 趋势', refreshMs: 120000 },
   { id: 'feed-digests', type: 'feed', endpoint: '/dashboards/feed/digests', title: 'feed 采集摘要', refreshMs: 60000 },
   { id: 'surge-ai-rep', type: 'surge', endpoint: '/dashboards/surge/ai-reputation', title: 'Surge 节点信誉', refreshMs: 30000 },
   { id: 'surge-packy', type: 'packy', endpoint: '/dashboards/surge/packy', title: 'PackyCode 出口', refreshMs: 60000 },
@@ -2175,8 +2179,9 @@ function round2(n) { return Math.round(n * 100) / 100 }
 // 2026-10-26：5 → 6，新增 host-restart（宿主重启卡）。
 // 2026-12-09：10 → 11，新增 fleet-hardware / fleet-services / agent-inventory 三张 table 卡。
 // 2026-12-10：11 → 12，新增 fleet-alerts（alerts.jsonl 的消费者）。
+// 2026-12-10：12 → 13，新增 fleet-trend（远端 24h 趋势）。
 // 同一个坑第三次提醒：store 存在即完全取代 DEFAULT_WIDGETS，不 bump ⇒ 对已有安装静默不可见。
-const DEFAULT_WIDGETS_VERSION = 12
+const DEFAULT_WIDGETS_VERSION = 13
 
 /**
  * Merge newly added built-in widgets into an existing store **at their declared
@@ -2847,6 +2852,52 @@ export function collectInventoryAlerts() {
   return { hosts: [], tables: [alertsTable(capped)] }
 }
 
+/** 远端 24h 趋势：10min 桶 × 24h = 145 点/台；只读既有 samples，不新增采集。 */
+const FLEET_HISTORY_WINDOW_MS = 24 * 3600e3
+const FLEET_HISTORY_BUCKET_MS = 10 * 60e3
+
+/** 样本文件按**本地日期**命名（fleet-collect 的 date +%Y%m%d）；24h 窗口最多跨两天。 */
+function sampleDayKeys(nowMs) {
+  const keys = []
+  for (let i = 0; i < 2; i += 1) {
+    const d = new Date(nowMs - i * 86400e3)
+    keys.push(`${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`)
+  }
+  return keys
+}
+
+export function collectFleetHistory(nowMs = Date.now()) {
+  const root = dashboardsRoot()
+  const hosts = []
+  for (const hostKey of INVENTORY_HOSTS) {
+    const rows = []
+    for (const day of sampleDayKeys(nowMs)) {
+      let raw
+      try { raw = readFileSync(join(root, hostKey, 'samples', `${day}.jsonl`), 'utf8') } catch { continue }
+      for (const line of raw.split('\n')) {
+        if (!line.trim()) continue
+        try { rows.push(JSON.parse(line)) } catch { /* 坏行只跳过该行（与采集端同口径） */ }
+      }
+    }
+    const agg = aggregateSamples(rows, { now: nowMs, windowMs: FLEET_HISTORY_WINDOW_MS, bucketMs: FLEET_HISTORY_BUCKET_MS })
+    const last = rows.length ? rows[rows.length - 1] : null
+    hosts.push({
+      hostKey,
+      host: typeof last?.host === 'string' && last.host ? last.host : hostKey,
+      platform: last?.platform ?? null,
+      ...agg,
+    })
+  }
+  return {
+    v: SNAPSHOT_VERSION,
+    ts: isoNow(),
+    bucketMs: FLEET_HISTORY_BUCKET_MS,
+    windowStart: hosts[0]?.windowStart ?? null,
+    windowEnd: hosts[0]?.windowEnd ?? null,
+    hosts,
+  }
+}
+
 function agentCell(agent) {
   if (!agent || !agent.installed) return { text: '—', status: 'idle' }
   const ver = agent.version ?? '?'
@@ -3456,6 +3507,8 @@ function collectSchedulerSurfaces() {
   const inventoryAgents = makePoller({ id: 'inventory-agents', collect: () => collectInventoryAgents(), intervalMs: 120000, timeoutMs: 5000 })
   // 告警台账每 60s 可能追加多行；60s 轮询足够（卡片只展示最近 30 条）。
   const inventoryAlerts = makePoller({ id: 'inventory-alerts', collect: () => collectInventoryAlerts(), intervalMs: 60000, timeoutMs: 5000 })
+  // 24h 趋势：读 2 个日文件（最多 ~1MB），120s 一次足够（样本 60s，趋势是慢变量）。
+  const inventoryHistory = makePoller({ id: 'inventory-history', collect: () => collectFleetHistory(), intervalMs: 120000, timeoutMs: 6000 })
 
 /** ── 设备心跳（fleet）：读各机推送/汇总到 storages/dashboards/<host>/samples/ 的样本 ──
  * 采集端是各机的廉价脚本（sysctl/vm_stat/CIM，60s 一条）；本插件只读文件、不做网络。
@@ -3613,6 +3666,7 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
     '/dashboards/inventory/services': inventoryServices,
     '/dashboards/inventory/agents': inventoryAgents,
     '/dashboards/inventory/alerts': inventoryAlerts,
+    '/dashboards/inventory/history': inventoryHistory,
   }
 
   // 告警判定第一阶段：每 60 秒跑一次，只写 alerts.jsonl 与 alert-state.json，不通知。
@@ -3628,6 +3682,7 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
     startPoller(inventoryServices, 60000),
     startPoller(inventoryAgents, 120000),
     startPoller(inventoryAlerts, 60000),
+    startPoller(inventoryHistory, 120000),
     startPoller(losUsage, cfg.losPollMs),
     startPoller(losTrends, Math.max(cfg.losPollMs, 120000)),
     startPoller(losMetrics, Math.max(cfg.losPollMs, 120000)),
@@ -3937,6 +3992,7 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
         if (method === 'GET' && path === '/dashboards/inventory/services') { sendJson(res, 200, await inventoryServices.get()); return }
         if (method === 'GET' && path === '/dashboards/inventory/agents') { sendJson(res, 200, await inventoryAgents.get()); return }
         if (method === 'GET' && path === '/dashboards/inventory/alerts') { sendJson(res, 200, await inventoryAlerts.get()); return }
+        if (method === 'GET' && path === '/dashboards/inventory/history') { sendJson(res, 200, await inventoryHistory.get()); return }
         if (method === 'GET' && path === '/dashboards/net/trend') { sendJson(res, 200, await netTrend.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet') { sendJson(res, 200, await fleetAdapter.get()); return }
         if (method === 'GET' && path === '/dashboards/fleet/alerts') { sendJson(res, 200, { v: SNAPSHOT_VERSION, ts: isoNow(), data: collectFleetAlerts() }); return }

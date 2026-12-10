@@ -380,9 +380,10 @@ test('host 冒烟：新增内置 widget 迁移进既有 store + 用户删除不�
     assert.ok(ids.includes('fleet-services'), 'v11 新增的 fleet-services 必须出现在迁移后的清单里')
     assert.ok(ids.includes('agent-inventory'), 'v11 新增的 agent-inventory 必须出现在迁移后的清单里')
     assert.ok(ids.includes('fleet-alerts'), 'v12 新增的 fleet-alerts 必须出现在迁移后的清单里')
+    assert.ok(ids.includes('fleet-trend'), 'v13 新增的 fleet-trend 必须出现在迁移后的清单里')
 
     const disk1 = JSON.parse(readFileSync(storePath, 'utf8'))
-    assert.equal(disk1.widgetsVersion, 12, '迁移必须把版本写进信封（否则每次读都重迁）；2026-12-10 11→12 因新增 fleet-alerts')
+    assert.equal(disk1.widgetsVersion, 13, '迁移必须把版本写进信封（否则每次读都重迁）；2026-12-10 12→13 因新增 fleet-trend')
     assert.equal(disk1.revision, 8, '迁移应走同一个 revision 守卫写，递增而非重置（夹具 revision=7 ⇒ +1）')
 
     // 幂等：版本已最新 ⇒ 第二次读不得再写盘
@@ -441,7 +442,7 @@ test('host 冒烟：内置卡插在声明位置，但不动用户自己的卡', 
     assert.ok(ids.indexOf('mine-uptime') < ids.indexOf('los-usage'), '用户卡的相对顺序必须保留')
     assert.equal(res.json.widgets.find((x) => x.id === 'mine-uptime').title, '我的探活')
     const onDisk = JSON.parse(readFileSync(join(storeDir, 'widgets.json'), 'utf8'))
-    assert.equal(onDisk.widgetsVersion, 12)
+    assert.equal(onDisk.widgetsVersion, 13)
   } finally {
     try { ctx.dispose() } catch { /* ignore */ }
     rmSync(dshHome, { recursive: true, force: true })
