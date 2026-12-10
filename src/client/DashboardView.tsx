@@ -12,6 +12,8 @@ import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 // 词表唯一实现在 host 侧 lib/format.mjs（V1：新鲜度渲染成词、未来时间夹到 0）。
 // 渲染层不再自建一份 —— 2026-10-28 实测两套实现已给出不同说法（`3m` vs `3 分钟前`）。
 import { ago as formatAgo } from '../../lib/format.mjs'
+// 「这次刷新出了什么事」是纯函数（lib/banner.mjs + test/banner.test.mjs）：过期/超时/失败三句话。
+import { snapshotBanner } from '../../lib/banner.mjs'
 // 分组与状态条都是纯函数（在 lib/ 里、有 test/ 咬住）：分组决定首屏看到什么，
 // 在 JSX 里手写一张 map 就只能靠肉眼维护。
 import { groupWidgets } from '../../lib/groups.mjs'
@@ -68,8 +70,11 @@ export interface ProbeTarget {
 
 interface Snapshot<T = unknown> {
   ts?: string
+  dataTs?: string | null
   data?: T | null
   error?: string | null
+  stale?: boolean
+  deadlineExceeded?: boolean
 }
 
 const fmtUsd = (v: number | null | undefined): string => {
@@ -731,6 +736,17 @@ const fmtAgo = (iso: string | null | undefined): string => {
   return Number.isFinite(at) ? formatAgo(at) : '—'
 }
 
+/** 横幅文案：过期 / 本次超时 / 采集失败三句话，都带“上次成功”。 */
+const bannerText = (b: { kind: string; lastOkAt: string | null; error: string | null }, t: (k: string) => string): string => {
+  const agoText = fmtAgo(b.lastOkAt)
+  if (b.kind === 'timeout') return t('banner.timeout').replace('{ago}', agoText)
+  if (b.kind === 'stale') return t('banner.stale').replace('{ago}', agoText)
+  const err = String(b.error ?? '')
+  return t('banner.error')
+    .replace('{error}', err.length > 90 ? `${err.slice(0, 90)}…` : err)
+    .replace('{ago}', agoText)
+}
+
 function SurgeNodeTable({ data, t }: { data: unknown; t: (k: string) => string }) {
   if (data == null || typeof data !== 'object') {
     return <p className={css.muted}>—</p>
@@ -1048,6 +1064,8 @@ function TrendChart({ data, t }: { data: unknown; t: (k: string) => string }) {
 interface ListRow {
   name?: string; ok?: boolean; degraded?: boolean; detail?: string; latencyMs?: number
   status?: string; latency?: number; uptime?: number; active?: boolean
+  /** 调度面行（2026-12-10）：ok|warn|error|unknown；缺省时回退 ok/degraded。 */
+  state?: string
 }
 
 
@@ -1065,7 +1083,7 @@ function FleetTable({ data }: { data: unknown }) {
         {hosts.map((h) => {
           const age = h.ageSec ?? null
           const state = age == null ? 'warning' : age <= 180 ? 'done' : age <= 600 ? 'warning' : 'error'
-          const ageText = age == null ? '—' : age < 60 ? `${age}s` : `${Math.round(age / 60)}m`
+          const ageText = fmtAgeSec(age)
           const pct = (v?: number | null) => (v == null ? '—' : `${Math.round(Number(v))}%`)
           // 双采样差异：与上一条相比的变化量。没有上一条时显示 —，不猜。
           const signed = (v?: number | null) => {
@@ -1103,11 +1121,13 @@ function FleetTable({ data }: { data: unknown }) {
   )
 }
 
-function ListCard({ data }: { data: unknown }) {
+function ListCard({ data, t }: { data: unknown; t: (k: string) => string }) {
   if (data == null || typeof data !== 'object') {
     return <p className={css.muted}>—</p>
   }
   const d = data as { results?: ListRow[]; monitors?: ListRow[]; down?: number; total?: number; enabled?: boolean; reason?: string }
+  // 关闭的后端必须先说“未启用”，否则空 results 会被画成 0/0 up（summary.mjs 的 strip 早已分开）。
+  if (d.enabled === false) return <p className={css.muted}>{d.reason ?? t('probe.disabled')}</p>
   if (d.reason && !d.results && !d.monitors) return <p className={css.muted}>{d.reason}</p>
   if (d.monitors) {
     return (
@@ -1133,17 +1153,29 @@ function ListCard({ data }: { data: unknown }) {
     )
   }
   const results = d.results ?? []
-  const degraded = results.filter((r) => r.degraded)
-  const down = results.filter((r) => !r.ok && !r.degraded)
-  const upCount = d.ok ?? results.length - down.length - degraded.length
-  const rowDot = (r: ListRow): StateDotState => (r.ok ? 'done' : r.degraded ? 'warning' : 'error')
-  const rowText = (r: ListRow) => (r.ok ? 'up' : r.degraded ? 'degraded' : 'down')
-  const rowCls = (r: ListRow) => (r.ok ? css.okText : r.degraded ? css.warnText : css.errText)
+  const stateOf = (r: ListRow): string => (typeof r.state === 'string' ? r.state : r.ok ? 'ok' : r.degraded ? 'warn' : 'error')
+  const degradedRows = results.filter((r) => stateOf(r) === 'warn')
+  const down = results.filter((r) => stateOf(r) === 'error')
+  const unknown = results.filter((r) => stateOf(r) === 'unknown')
+  const upCount = results.filter((r) => stateOf(r) === 'ok').length
+  const rowDot = (r: ListRow): StateDotState => (stateOf(r) === 'ok' ? 'done'
+    : stateOf(r) === 'warn' ? 'warning'
+      : stateOf(r) === 'unknown' ? 'idle' : 'error')
+  const rowText = (r: ListRow): string => (stateOf(r) === 'ok' ? t('svc.up')
+    : stateOf(r) === 'warn' ? t('svc.degraded')
+      : stateOf(r) === 'unknown' ? t('svc.unknown')
+        // 调度行（有 state）的 error 是“故障”；探活行没有 state，沿用 down=“不可用”。
+        : (typeof r.state === 'string' ? t('svc.error') : t('svc.down')))
+  const rowCls = (r: ListRow): string => (stateOf(r) === 'ok' ? css.okText
+    : stateOf(r) === 'warn' ? css.warnText
+      : stateOf(r) === 'unknown' ? css.muted : css.errText)
   return (
     <div>
       <div className={css.pillRow}>
-        <span className={`${css.pill} ${down.length ? css.pillWarn : degraded.length ? css.pillWarn : css.pill}`}>
-          {upCount}/{d.total ?? results.length} up{degraded.length ? ` · ${degraded.length} degraded` : ''}
+        <span className={`${css.pill} ${down.length || degradedRows.length || unknown.length ? css.pillWarn : css.pill}`}>
+          {upCount}/{d.total ?? results.length} {t('svc.up')}
+          {degradedRows.length ? ` · ${degradedRows.length} ${t('svc.degraded')}` : ''}
+          {unknown.length ? ` · ${unknown.length} ${t('svc.unknown')}` : ''}
         </span>
       </div>
       <table className={css.table}>
@@ -1179,8 +1211,42 @@ interface TableColumn { key: string; label: string; align?: 'left' | 'right' }
 interface TableCell { text: string; status?: string }
 interface TableRow { [key: string]: string | number | boolean | null | undefined | TableCell }
 interface TableSpec { name: string; title?: string; columns: TableColumn[]; rows: TableRow[] }
-interface HostState { host: string; hostKey: string; ok: boolean; reason?: string | null; state?: string; ageSec?: number | null }
+interface HostState {
+  host: string
+  hostKey: string
+  ok: boolean
+  reason?: string | null
+  state?: string
+  ageSec?: number | null
+  coverage?: Record<string, boolean> | null
+  partial?: boolean
+  errors?: { table?: string; kind?: string }[]
+}
 interface TableData { hosts?: HostState[]; summary?: unknown; tables?: TableSpec[]; error?: string }
+
+const COVERAGE_LABEL: Record<string, string> = {
+  system: 'system', agents: 'agents', packages: 'pkgs', dshPlugins: 'plugins',
+  mcpServers: 'mcp', skills: 'skills', services: 'svc', ports: 'ports',
+}
+/** 表名 → 采集覆盖键（硬件的表叫 hardware，coverage 键叫 system；不能直接同名取）。 */
+const COVERAGE_KEY: Record<string, string | null> = {
+  hardware: 'system',
+  services: 'services',
+  'agent-matrix': 'agents',
+  'dsh-plugins': 'dshPlugins',
+  'inventory-counts': null,
+}
+const SVC_LABEL: Record<string, string> = {
+  running: 'svc.running', exited: 'svc.exited', failed: 'svc.failed', inconclusive: 'svc.inconclusive',
+  killed: 'svc.killed', unknown: 'svc.unknown', 'never-run': 'svc.neverRun', disabled: 'svc.disabled',
+  ok: 'svc.ok', stale: 'svc.stale', missing: 'svc.missing', error: 'svc.error',
+}
+function labelOf(v: string, t: (k: string) => string): string {
+  const key = SVC_LABEL[v]
+  if (!key) return v
+  const label = t(key)
+  return label === key ? v : label
+}
 
 const isCell = (v: unknown): v is TableCell =>
   !!v && typeof v === 'object' && typeof (v as TableCell).text === 'string'
@@ -1188,7 +1254,8 @@ const isCell = (v: unknown): v is TableCell =>
 const dotForCell = (status?: string): StateDotState => {
   if (status === 'done' || status === 'ok' || status === 'running') return 'done'
   if (status === 'error' || status === 'failed') return 'error'
-  if (status === 'warning' || status === 'stale') return 'warning'
+  if (status === 'warning' || status === 'stale' || status === 'warn') return 'warning'
+  // 判不了 / 未登记 / 已终止 / 从未跑 / 未启用：灰点，明确“不是故障，也不是正常”。
   return 'idle'
 }
 
@@ -1204,12 +1271,25 @@ function HostChips({ hosts, t }: { hosts?: HostState[]; t: (k: string) => string
   return (
     <div className={css.pillRow}>
       {hosts.map((h) => {
-        const text = h.ok
-          ? `${h.host} · ${fmtAgeSec(h.ageSec)}`
-          : `${h.host} · ${t(`table.reason.${h.reason ?? 'missing'}`)}`
-        const dot: StateDotState = h.ok ? (h.state === 'stale' ? 'warning' : 'done') : h.state === 'missing' ? 'idle' : 'error'
+        const missing = Object.entries(h.coverage ?? {})
+          .filter(([, v]) => v === false)
+          .map(([k]) => COVERAGE_LABEL[k] ?? k)
+          .slice(0, 3)
+        const bad = !h.ok
+        const stale = h.ok && h.state === 'stale'
+        const warn = bad || stale || missing.length > 0
+        const base = h.ok ? `${h.host} · ${fmtAgeSec(h.ageSec)}` : `${h.host} · ${t(`table.reason.${h.reason ?? 'missing'}`)}`
+        const text = base
+          + (stale ? ` · ${t('table.stale')}` : '')
+          + (missing.length ? ` · ${missing.join('✗ ')}✗` : '')
+          + (h.errors && h.errors.length ? ` · ${t('table.errors').replace('{n}', String(h.errors.length))}` : '')
+        const dot: StateDotState = bad ? (h.state === 'missing' ? 'idle' : 'error') : (stale || missing.length ? 'warning' : 'done')
+        const title = [
+          h.reason ? String(h.reason) : '',
+          ...(h.errors ?? []).map((e) => `${e.table ?? '?'}:${e.kind ?? '?'}`),
+        ].filter(Boolean).join(' · ') || undefined
         return (
-          <span key={h.hostKey} className={`${css.pill} ${h.ok ? css.pillDim : css.pillWarn}`} title={h.reason ?? undefined}>
+          <span key={h.hostKey} className={`${css.pill} ${warn ? css.pillWarn : css.pillDim}`} title={title}>
             <span className={css.rowDot}><StateDot state={dot} size={8} /></span>
             {text}
           </span>
@@ -1219,17 +1299,23 @@ function HostChips({ hosts, t }: { hosts?: HostState[]; t: (k: string) => string
   )
 }
 
-function ServicesSummary({ summary }: { summary?: unknown }) {
+function ServicesSummary({ summary, t }: { summary?: unknown; t: (k: string) => string }) {
   if (!Array.isArray(summary) || summary.length === 0) return null
   return (
     <div className={css.pillRow}>
       {summary.map((s) => {
-        const row = s as { host?: string; ok?: boolean; total?: number | null; services?: { running?: number; exited?: number; failed?: number; disabled?: number; neverRun?: number } | null }
+        const row = s as {
+          host?: string; ok?: boolean; total?: number | null
+          services?: { running?: number; failed?: number; inconclusive?: number; killed?: number } | null
+        }
         if (!row.ok || !row.services) return null
         const sv = row.services
+        const inc = (sv.inconclusive ?? 0) + (sv.killed ?? 0)
+        const bad = (sv.failed ?? 0) + inc
         return (
-          <span key={row.host} className={`${css.pill} ${row.services.failed ? css.pillWarn : css.pillDim}`}>
-            {row.host} · 运行 {sv.running ?? '—'} · 失败 {sv.failed ?? '—'} · 共 {row.total ?? '—'}
+          <span key={row.host} className={`${css.pill} ${bad ? css.pillWarn : css.pillDim}`}>
+            {row.host} · {t('svc.running')} {sv.running ?? '—'} · {t('svc.failed')} {sv.failed ?? '—'}
+            {inc ? ` · ${t('svc.inconclusive')} ${inc}` : ''} · {t('svc.total')} {row.total ?? '—'}
           </span>
         )
       })}
@@ -1243,23 +1329,38 @@ function TableCard({ data, widgetId, t }: { data: unknown; widgetId: string; t: 
   const d = data as TableData
   const tables = Array.isArray(d.tables) ? d.tables : []
   if (!tables.length) return <p className={css.muted}>{t('table.empty')}</p>
+  const hosts = d.hosts ?? []
   return (
     <div>
-      <HostChips hosts={d.hosts} t={t} />
-      {widgetId === 'fleet-services' ? <ServicesSummary summary={d.summary} /> : null}
+      <HostChips hosts={hosts} t={t} />
+      {widgetId === 'fleet-services' ? <ServicesSummary summary={d.summary} t={t} /> : null}
       {tables.map((table) => {
         const isServices = widgetId === 'fleet-services' && table.name === 'services'
         const isPlugins = widgetId === 'agent-inventory' && table.name === 'dsh-plugins'
         const filtered = isServices
-          ? table.rows.filter((r) => r.key === true || r.status === 'failed')
+          // 判不了/被信号终止也是“要人看一眼”的状态：不能只在 failed 时才出现在默认视图。
+          ? table.rows.filter((r) => r.key === true || ['failed', 'inconclusive', 'killed'].includes(String(r.status)))
           : isPlugins
             ? table.rows.filter((r) => r.enabled === true)
             : table.rows
         const rows = showAll || (!isServices && !isPlugins) ? table.rows : filtered
         const canToggle = (isServices || isPlugins) && table.rows.length !== filtered.length
+        const covKey = COVERAGE_KEY[table.name] ?? null
+        const gaps = covKey
+          ? hosts.filter((h) => h.ok && h.coverage && h.coverage[covKey] === false)
+          : []
+        const gapErrors = gaps.flatMap((h) => (h.errors ?? [])
+          .filter((e) => e.table === covKey || (covKey === 'system' && e.table === 'system'))
+          .map((e) => `${h.host}:${e.kind}`))
         return (
           <div key={table.name}>
             {tables.length > 1 ? <p className={css.groupHint}>{table.title ?? table.name}</p> : null}
+            {gaps.length ? (
+              <p className={css.groupHint} title={gapErrors.join(' · ') || undefined}>
+                {t('table.notCollected').replace('{hosts}', gaps.map((h) => h.host).join('、'))}
+                {gapErrors.length ? `（${gapErrors.join(' · ')}）` : ''}
+              </p>
+            ) : null}
             <table className={css.table}>
               <thead>
                 <tr>
@@ -1273,15 +1374,17 @@ function TableCard({ data, widgetId, t }: { data: unknown; widgetId: string; t: 
                   <tr key={i}>
                     {table.columns.map((c) => {
                       const v = r[c.key]
-                      const status = c.key === 'status' && typeof v === 'string'
-                        ? v
-                        : isCell(v) ? v.status : undefined
+                      const isStatusCol = c.key === 'status' || c.key === 'state'
+                      const statusText = isStatusCol && typeof v === 'string' ? v : undefined
+                      const status = statusText ?? (isCell(v) ? v.status : undefined)
+                      const display = statusText ? labelOf(statusText, t) : cellText(v)
+                      const cls = statusText === 'failed' || statusText === 'error' ? css.errText
+                        : statusText === 'running' ? css.okText
+                          : statusText ? css.muted : undefined
                       return (
                         <td key={c.key} className={c.align === 'right' ? css.num : undefined}>
                           {status ? <span className={css.rowDot}><StateDot state={dotForCell(status)} size={8} /></span> : null}
-                          <span className={typeof v === 'string' && c.key === 'status' ? (v === 'failed' ? css.errText : v === 'running' ? css.okText : css.muted) : undefined}>
-                            {cellText(v)}
-                          </span>
+                          <span className={cls}>{display}</span>
                         </td>
                       )
                     })}
@@ -1292,7 +1395,7 @@ function TableCard({ data, widgetId, t }: { data: unknown; widgetId: string; t: 
             </table>
             {canToggle ? (
               <div className={css.cardMore}>
-                <button type="button" className={css.btnSmall} onClick={() => setShowAll((v) => !v)}>
+                <button type="button" className={css.btnSmall} onClick={() => setShowAll((v) => !v)} aria-expanded={showAll}>
                   {showAll ? t('table.showKeyOnly') : t('table.showAll').replace('{n}', String(table.rows.length))}
                 </button>
               </div>
@@ -1341,7 +1444,7 @@ function FeedCard({ data, t }: { data: unknown; t: (k: string) => string }) {
             >
               <span className={css.feedTitle}>{g.title ?? g.file ?? '—'}</span>
               <span className={css.feedTime}>
-                {g.at ? new Date(g.at).toLocaleString() : '—'}
+                {g.at ? fmtAgo(g.at) : '—'}
                 {g.lines != null ? ` · ${g.lines} 行` : ''}
               </span>
             </button>
@@ -1397,7 +1500,7 @@ function HostRestartCard({ data, t }: { data: unknown; t: (k: string) => string 
   const send = async (force: boolean) => {
     setBusy(true); setBad(false); setNotice(null)
     try {
-      const res = await fetch('/host-restart/request', {
+      const res = await fetch('/dashboards/host-restart/request', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-dsh-host-restart': '1' },
         body: JSON.stringify({ confirm: true, ...(force ? { force: true } : {}), reason: 'dashboards card' }),
@@ -1567,6 +1670,8 @@ function WidgetCard({ widget, snap, t, editing, removing, onRemove }: {
 }) {
   const d = snap?.data as unknown
   const hasError = !!(snap?.error || (d as { error?: string } | null)?.error)
+  // 有旧数据时不再整卡替换：横幅说明“这份数据是旧的/这次失败”，数字仍然可读（poller 失败不推进 ts）。
+  const banner = d != null ? snapshotBanner(snap) : null
   // 长卡折叠：正文实测高度超过阈值才出「展开」。展开态不写回 store——
   // 它是本次阅读的临时动作，不是配置。
   const bodyRef = useRef<HTMLDivElement | null>(null)
@@ -1599,40 +1704,45 @@ function WidgetCard({ widget, snap, t, editing, removing, onRemove }: {
       </header>
       <div className={`${css.bodyWrap} ${tall && !expanded ? css.bodyFaded : ''}`}>
         <div ref={bodyRef} className={`${css.cardBody} ${tall && !expanded ? css.cardBodyClamped : ''}`}>
-        {hasError ? (
+        {hasError && d == null ? (
           <p className={css.error}>⚠️ {snap?.error || (d as { error?: string }).error}</p>
-        ) : widget.type === 'tasks' ? (
-          <TasksCard data={d} />
-        ) : widget.type === 'stat' ? (
-          <StatCard data={d} t={t} />
-        ) : widget.type === 'matrix' ? (
-          <NodeMatrix data={d} t={t} />
-        ) : widget.type === 'fleet' ? (
-          <FleetTable data={d} />
-        ) : widget.type === 'chart' ? (
-          <TrendChart data={d} t={t} />
-        ) : widget.type === 'list' ? (
-          <ListCard data={d} />
-        ) : widget.type === 'surge' ? (
-          <SurgeNodeTable data={d} t={t} />
-        ) : widget.type === 'packy' ? (
-          <PackyTable data={d} t={t} />
-        ) : widget.type === 'feed' ? (
-          <FeedCard data={d} t={t} />
-        ) : widget.type === 'quota' ? (
-          <QuotaCard data={d} />
-        ) : widget.type === 'usage' ? (
-          <UsageCard data={d} />
-        ) : widget.type === 'reconcile' ? (
-          <ReconcileCard data={d} />
-        ) : widget.type === 'disk' ? (
-          <DiskCard data={d} t={t} />
-        ) : widget.type === 'host' ? (
-          <HostRestartCard data={d} t={t} />
-        ) : widget.type === 'table' ? (
-          <TableCard data={d} widgetId={widget.id} t={t} />
         ) : (
-          <p className={css.muted}>{t('noData')}</p>
+          <>
+            {banner ? <p className={css.snapBanner}>⚠ {bannerText(banner, t)}</p> : null}
+            {widget.type === 'tasks' ? (
+              <TasksCard data={d} />
+            ) : widget.type === 'stat' ? (
+              <StatCard data={d} t={t} />
+            ) : widget.type === 'matrix' ? (
+              <NodeMatrix data={d} t={t} />
+            ) : widget.type === 'fleet' ? (
+              <FleetTable data={d} />
+            ) : widget.type === 'chart' ? (
+              <TrendChart data={d} t={t} />
+            ) : widget.type === 'list' ? (
+              <ListCard data={d} t={t} />
+            ) : widget.type === 'surge' ? (
+              <SurgeNodeTable data={d} t={t} />
+            ) : widget.type === 'packy' ? (
+              <PackyTable data={d} t={t} />
+            ) : widget.type === 'feed' ? (
+              <FeedCard data={d} t={t} />
+            ) : widget.type === 'quota' ? (
+              <QuotaCard data={d} />
+            ) : widget.type === 'usage' ? (
+              <UsageCard data={d} />
+            ) : widget.type === 'reconcile' ? (
+              <ReconcileCard data={d} />
+            ) : widget.type === 'disk' ? (
+              <DiskCard data={d} t={t} />
+            ) : widget.type === 'host' ? (
+              <HostRestartCard data={d} t={t} />
+            ) : widget.type === 'table' ? (
+              <TableCard data={d} widgetId={widget.id} t={t} />
+            ) : (
+              <p className={css.muted}>{t('noData')}</p>
+            )}
+          </>
         )}
         </div>
       </div>

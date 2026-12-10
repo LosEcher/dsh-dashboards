@@ -43,8 +43,10 @@ GET /dashboards/los/usage      GET /dashboards/los/trends   GET /dashboards/los/
 GET /dashboards/los/nodes      GET /dashboards/macos        GET /dashboards/macos/history
 GET /dashboards/probe          GET /dashboards/glances      GET /dashboards/kuma
 GET /dashboards/inventory/hardware   三台设备/机型/OS/运行时长/内存/磁盘 + 实时心跳（type=table）
-GET /dashboards/inventory/services   三台 services 全量 + 每台 summary.services（type=table）
+GET /dashboards/inventory/services   三台 services + 每台 summary.services（type=table）
 GET /dashboards/inventory/agents     7×3 Agent 版本/授权矩阵 + DSH 插件表 + 计数（type=table）
+GET /dashboards/host-restart         宿主状态（同源回环读 dsh-web-host-restart）
+POST /dashboards/host-restart/request 重启请求（转发到 hostUrl；必须带 x-dsh-host-restart: 1，body ≤4KB）
 GET /dashboards/registry     第三方注册卡只读清单 + 拒绝原因（P1 seam）
 GET /dashboards/feed/digests  feed 采集摘要报告（scheduler-reports/feed-digest-*.md）
 GET /dashboards/egress        出网清单（每项外呼的目标/用途/凭据 + 当前开关）
@@ -79,6 +81,7 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 | `missing` | 文件不存在（该主机从未交付） | 全 `—`，不写 0 |
 | `bad-json` | 文件存在但解析失败 | 全 `—` + 红点 |
 | `incompatible-v` | `v !== 1`（契约变了） | **不渲染任何数字** |
+| `bad-shape` | v1 + ok:true 但缺 `tables/summary` | 全 `—` + 红点（采集端契约坏了） |
 | `remote-not-ok` | 采集端自己写 `ok:false` | 该主机不出行（不沿用上次值） |
 
 **三张卡**（`DEFAULT_WIDGETS_VERSION` 10 → 11，已有 store 会按声明位置补齐）：
@@ -86,12 +89,35 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 | id | group | type | 端点 | 刷新 | 默认过滤 |
 |---|---|---|---|---|---|
 | `fleet-hardware` | fleet | table | `/dashboards/inventory/hardware` | 60s | —（三行：型号/OS/运行时长/内存/磁盘 + 实时 CPU/内存/磁盘/心跳） |
-| `fleet-services` | status | table | `/dashboards/inventory/services` | 60s | 只看 `key=true` 或 `status=failed`；顶部显示每台 `summary.services`；可「显示全部」 |
+| `fleet-services` | status | table | `/dashboards/inventory/services` | 60s | 只看 `key=true` 或 `status ∈ failed/inconclusive/killed`；顶部显示每台 `summary.services`；可「显示全部」 |
 | `agent-inventory` | software | table | `/dashboards/inventory/agents` | 120s | 插件表只看 `enabled`；7×3 Agent 矩阵与计数表恒显；可展开全部 |
 
 `TableCard` 的单元格是 `string | number | boolean | null`，或 `{text, status}`（`status` 走 StateDot：
 `done/warning/error/idle`）；缺值一律 `—`。`dshPlugins` 只透出 `name/version/enabled/source`，
 **不渲染本机绝对路径**（采集层的 `spec` 字段在端点里被丢弃）。
+
+2026-12-10 起，服务状态按**作业自己登记的 `exitSemantics.okCodes`** 解释（采集端实现）：
+登记过的非零是业务判决（`exited`），`2` = `inconclusive`、负数 = `killed`，未登记按 `[0]` 回落。
+`coverage`/`partial`/`errors[{table,kind}]` 透出到 cards：某张表没采到时表头写「未采集」，主机的
+chips 上带 `packages✗` 与「N 条采集告警」；不再把「采不到」画成空表或 0。
+
+### 调度面（2026-12-10 改版）
+
+7 行：`dsh-scheduler` / `launchd 注册门禁` / `launchd 作业活性` / 原生 schedule / 未落地补丁 /
+rust 门禁 / 治理案件。每行 `state ∈ ok|warn|error|unknown`；unknown 是灰点，**不是红**。
+
+- 作业行按 `lastStatus=failed / consecutiveFailures>0 / state=paused` 判红，原因取
+  `SCHEDULER-STATUS.json` 的 `automationJobs.red[]`（红榜 name 被截断时按前缀关联；对不上就不写原因）。
+- launchd 两行读 daily-obs（07:45）的 `SCHEDULER-STATUS.json`：**不再**用
+  `registry.count === jobs.length` 自证；结论超过 30h 或时间戳非法/在未来 ⇒ 判不了。
+- `merged_rc` 只接受整数 0/1/2：`null` 不得被 `Number()` 读成 0；2 = 判不了，认损只作用于 1。
+- 夜间补丁的结论本身带 48h 新鲜度：作业停跑后「0 张未落地」不会永久绿。
+
+### 刷新失败时保留数据（2026-12-10）
+
+poller 失败会保留旧快照并置 `stale`。客户端不再整卡替换成一行 ⚠️：数据仍在时加一条黄条
+（「数据已过期（上次成功 N 分钟前）」/「本次刷新超时」/「采集失败：…」），只有**从未拿到数据**
+才整卡故障。文案与判定在 `lib/banner.mjs`（`test/banner.test.mjs`）。
 
 ### 注册 seam（P1，2026-12-09）
 

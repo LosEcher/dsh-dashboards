@@ -277,6 +277,16 @@
   margin: 4px 0;
 }
 
+/* 数据仍在、只是这次刷新失败/过期：用横幅说明，不把数字藏起来（2026-12-10）。 */
+.snapBanner {
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 65%, var(--dsw-alias-label-primary));
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 8%, transparent);
+  border-radius: 6px;
+  padding: 4px 6px;
+  margin: 0 0 6px;
+}
+
 .pillRow {
   display: flex;
   flex-wrap: wrap;
