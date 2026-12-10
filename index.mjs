@@ -39,6 +39,7 @@ import { createWidgetRegistry } from './lib/registry.mjs'
 import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeReplace, capList, capText, egressEnabled, egressInventory, writeJsonAtomic, SNAPSHOT_VERSION } from './lib/safety.mjs'
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
 import { buildSchedulerSurfaces, fmtLocal } from './lib/scheduler-surfaces.mjs'
+import { snapshotEtag } from './lib/etag.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
 // 服务/主机的“多久以前”与客户端同一套词（V1：不渲染裸时间戳）。
 import { ago as agoWord } from './lib/format.mjs'
@@ -3557,7 +3558,24 @@ function collectFleetAlerts() {
   return { hosts }
 }
 
-const fleetSnapshot = () => ({ v: SNAPSHOT_VERSION, ts: isoNow(), attemptedAt: isoNow(), dataTs: isoNow(), data: collectFleetHosts(), error: null, stale: false })
+const fleetSnapshot = () => {
+  const data = collectFleetHosts()
+  // dataTs = 最新心跳样本的时间，不是读取时间：心跳 60s 一次，15s 轮询之间
+  // ETag 才能命中 304；用 now 等于每次都说“新数据”，条件请求永远失效。
+  const newest = data.hosts.reduce((max, h) => {
+    const t = Date.parse(String(h?.ts ?? ''))
+    return Number.isFinite(t) && t > max ? t : max
+  }, 0)
+  return {
+    v: SNAPSHOT_VERSION,
+    ts: isoNow(),
+    attemptedAt: isoNow(),
+    dataTs: newest ? new Date(newest).toISOString() : isoNow(),
+    data,
+    error: null,
+    stale: false,
+  }
+}
 // 让 snapshot 聚合器能像 poller 一样取它（get + snapshot 两个方法就够）
 const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSnapshot() }
 
@@ -3875,7 +3893,20 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
             const snap = await boundedGet(p)
             return { id: w.id, type: w.type, endpoint: w.endpoint, title: w.title, refreshMs: w.refreshMs, snap }
           }))
-          sendJson(res, 200, { ts: new Date().toISOString(), widgets: items })
+          // 条件请求：数据身份没变就 304，不重复传 100KB+（client 保留当前 widgets）。
+          const etag = snapshotEtag(items)
+          const inm = String(req.headers['if-none-match'] ?? '').trim()
+          if (inm && inm === etag) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'no-cache' })
+            res.end()
+            return
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            ETag: etag,
+          })
+          res.end(JSON.stringify({ ts: new Date().toISOString(), widgets: items }))
           return
         }
         if (method === 'GET' && path === '/dashboards/status') {

@@ -1960,10 +1960,18 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
   useEffect(() => {
     let alive = true
     let timer: ReturnType<typeof setInterval> | null = null
+    let etag: string | null = null
     const load = async () => {
       try {
-        const res = await fetch('/dashboards/snapshot', { signal: AbortSignal.timeout(15000) })
+        // 条件请求：数据身份没变时宿主回 304（100KB+ 不重复传），保留当前 widgets。
+        const res = await fetch('/dashboards/snapshot', {
+          headers: etag ? { 'if-none-match': etag } : undefined,
+          signal: AbortSignal.timeout(15000),
+        })
+        if (res.status === 304) return
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const next = res.headers.get('etag')
+        if (next) etag = next
         const d = await res.json() as { widgets?: SnapshotWidget[] }
         if (alive) {
           widgetsRef.current = d.widgets ?? []
