@@ -76,8 +76,9 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 ### 设备与软件看板（fleet-inventory，2026-12-09）
 
 数据面**不在本插件**：dsfolder 的 `scripts/fleet-probe/` 在三台机各自 300s 产出
-`latest.json`，M1 的 `fleet-collect.sh` 汇总到 `~/.dsh/storages/dashboards/<host>/inventory/latest.json`
-（目录键固定 `Echers-Mbp` / `m3` / `win`）。本插件只读这份文件，**不 SSH、不采集、不重算 coverage**。
+`latest.json`，M1 的 `fleet-collect.sh` 汇总到 `~/.dsh/storages/dashboards/<host>/inventory/latest.json`。
+主机清单读 `~/.dsh/storages/dashboards/hosts.json`（缺/坏时回落 `Echers-Mbp` / `m3` / `win`）；
+**加第四台只改登记表 + 在第四台装采集器，本插件不改代码**。本插件只读这份文件，**不 SSH、不采集、不重算 coverage**。
 
 **两个 `tables` 形状，别混用**：
 

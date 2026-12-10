@@ -2490,9 +2490,24 @@ function registerMirror(ctx, cfg) {
  *   remote-not-ok   采集端自己写 ok:false         → 不沿用上一次值（该主机不出行）
  *   stale           capturedAt 超过 10 分钟       → 数字仍显示，但标 stale
  */
-const INVENTORY_HOSTS = ['Echers-Mbp', 'm3', 'win']
+// 2026-12-10：主机登记表（`~/.dsh/storages/dashboards/hosts.json`）是唯一清单；
+// 缺/坏时回落这三台（老安装兼容）。加第四台只需改登记表，不改代码。
+const DEFAULT_INVENTORY_HOSTS = ['Echers-Mbp', 'm3', 'win']
 const INVENTORY_STALE_MS = 10 * 60_000
 const AGENT_ORDER = ['claude', 'codex', 'gemini', 'grok', 'kimi', 'opencode', 'dsh']
+
+/** 主机清单 key（顺序即展示顺序）。登记表形状：{v:1,hosts:[{key,label,kind,ssh}]}。 */
+export function inventoryHosts() {
+  try {
+    const doc = JSON.parse(readFileSync(join(dashboardsRoot(), 'hosts.json'), 'utf8'))
+    const list = Array.isArray(doc?.hosts) ? doc.hosts : []
+    const keys = list
+      .map((h) => (typeof h === 'string' ? h : h?.key))
+      .filter((k) => typeof k === 'string' && k.length > 0)
+    if (keys.length) return keys
+  } catch { /* 缺文件/坏 JSON ⇒ 回落 */ }
+  return DEFAULT_INVENTORY_HOSTS
+}
 
 function dashboardsRoot() {
   // 测试可指向夹具目录；生产恒为 DSH home 下的 storages/dashboards。
@@ -2685,7 +2700,7 @@ export function collectInventoryHardware(nowMs = Date.now()) {
     fleet = []
   }
   const fleetBy = new Map(fleet.map((h) => [h.host, h]))
-  const hosts = INVENTORY_HOSTS.map((key) => readInventoryHost(key, nowMs))
+  const hosts = inventoryHosts().map((key) => readInventoryHost(key, nowMs))
   const rows = hosts.map((inv) => {
     const sys = inv.ok ? inv.doc.tables?.system?.[0] ?? null : null
     const live = fleetBy.get(inv.hostKey) ?? null
@@ -2739,7 +2754,7 @@ export function collectInventoryHardware(nowMs = Date.now()) {
 
 /** services：三台 services 全量 + 每台 summary.services。 */
 export function collectInventoryServices(nowMs = Date.now()) {
-  const hosts = INVENTORY_HOSTS.map((key) => readInventoryHost(key, nowMs))
+  const hosts = inventoryHosts().map((key) => readInventoryHost(key, nowMs))
   const rows = []
   const summary = []
   for (const inv of hosts) {
@@ -2873,7 +2888,7 @@ function sampleDayKeys(nowMs) {
 export function collectFleetHistory(nowMs = Date.now()) {
   const root = dashboardsRoot()
   const hosts = []
-  for (const hostKey of INVENTORY_HOSTS) {
+  for (const hostKey of inventoryHosts()) {
     const rows = []
     for (const day of sampleDayKeys(nowMs)) {
       let raw
@@ -2914,7 +2929,7 @@ function agentCell(agent) {
 
 /** agents：7 个 Agent × 三台矩阵 + M1 的 DSH 插件表 + 各机 MCP/skills 计数。 */
 export function collectInventoryAgents(nowMs = Date.now()) {
-  const hosts = INVENTORY_HOSTS.map((key) => readInventoryHost(key, nowMs))
+  const hosts = inventoryHosts().map((key) => readInventoryHost(key, nowMs))
   const columns = [{ key: 'agent', label: 'Agent' }].concat(
     hosts.map((h) => ({ key: h.hostKey, label: h.label, align: 'left' })),
   )

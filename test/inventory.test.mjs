@@ -401,3 +401,15 @@ test('当前告警：critical 红、状态过期判不了、缺文件 —', () =
     assert.equal(alertCellFor('nope').text, '—')
   })
 })
+
+test('host 登记表：加第四台只改 hosts.json（顺序即展示顺序）', () => {
+  withRoot((root) => {
+    writeFileSync(join(root, 'hosts.json'), JSON.stringify({
+      v: 1,
+      hosts: [{ key: 'm3' }, { key: 'win' }, { key: 'Echers-Mbp' }, { key: 'm4', label: '第四台' }],
+    }))
+    const rows = collectInventoryHardware().tables[0].rows
+    assert.deepEqual(rows.map((r) => r.hostKey), ['m3', 'win', 'Echers-Mbp', 'm4'])
+    assert.equal(rows[3].state, 'missing') // 没快照不写 0
+  })
+})
