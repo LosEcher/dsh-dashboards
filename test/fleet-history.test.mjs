@@ -4,7 +4,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { aggregateSamples } from '../lib/fleet-history.mjs'
+import { aggregateSamples, newestSampleTs } from '../lib/fleet-history.mjs'
 
 const NOW = Date.parse('2026-12-10T12:00:00Z')
 const at = (msAgo) => new Date(NOW - msAgo).toISOString()
@@ -54,4 +54,12 @@ test('空输入：点全是 null，不编 0', () => {
   assert.equal(r.samples, 0)
   assert.ok(r.points.every((p) => p === null))
   assert.equal(r.gaps, r.points.length)
+})
+
+test('newestSampleTs：空源返回 null，不伪造 now', () => {
+  assert.equal(newestSampleTs([]), null)
+  assert.equal(newestSampleTs(null), null)
+  assert.equal(newestSampleTs([{ ts: 'bad' }, {}]), null)
+  const ts = (s) => Date.parse(s)
+  assert.equal(newestSampleTs([{ ts: '2026-12-10T01:00:00Z' }, { ts: '2026-12-10T02:00:00Z' }]), ts('2026-12-10T02:00:00Z'))
 })

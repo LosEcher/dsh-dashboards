@@ -40,7 +40,7 @@ import { plausibleTimestamp, publishNetSample, readJsonEnvelope, saveEnvelopeRep
 import { degradeAuthChannels } from './lib/quota-degrade.mjs'
 import { buildSchedulerSurfaces, fmtLocal } from './lib/scheduler-surfaces.mjs'
 import { snapshotEtag } from './lib/etag.mjs'
-import { aggregateSamples } from './lib/fleet-history.mjs'
+import { aggregateSamples, newestSampleTs } from './lib/fleet-history.mjs'
 import { GIB_BYTES, formatGiB, dfHumanToBytes, parseDiskProbe, deriveDisk, crossCheck, judgeDiskAlert, decideAlert, diskTrendFromFree, formatDiskAlert, parseLocalSnapshots } from './lib/disk.mjs'
 // 服务/主机的“多久以前”与客户端同一套词（V1：不渲染裸时间戳）。
 import { ago as agoWord } from './lib/format.mjs'
@@ -2349,15 +2349,19 @@ function saveProbeTargets(targets, expectedRevision = null) {
 }
 
 /** 读请求 JSON body（失败 → 空对象，与 widgets PUT 同语义）。 */
-function readJsonBody(req) {
-  return new Promise((resolve) => {
-    let acc = ''
-    req.on('data', (chunk) => { acc += chunk })
-    req.on('end', () => {
-      try { resolve(acc ? JSON.parse(acc) : {}) } catch { resolve({}) }
-    })
-    req.on('error', () => resolve({}))
-  })
+// 写路由的 body 硬上限（2026-12-10 codex 评审）：widgets 32 卡约 4KB，给足 256KB；
+// probe-targets 是几十条目标，64KB 足够。超限一律 413，不读进内存。
+const WIDGETS_BODY_LIMIT = 256 * 1024
+const PROBE_TARGETS_BODY_LIMIT = 64 * 1024
+
+async function readJsonBodyLimited(req, limit) {
+  const { buf, tooLarge } = await readRawBodyLimited(req, limit)
+  if (tooLarge) return { body: null, tooLarge: true }
+  try {
+    return { body: buf.length ? JSON.parse(buf.toString('utf8')) : {}, tooLarge: false }
+  } catch {
+    return { body: {}, tooLarge: false }
+  }
 }
 
 function sendJson(res, status, json) {
@@ -3613,17 +3617,16 @@ function collectFleetAlerts() {
 
 const fleetSnapshot = () => {
   const data = collectFleetHosts()
+  const hosts = Array.isArray(data?.hosts) ? data.hosts : []
   // dataTs = 最新心跳样本的时间，不是读取时间：心跳 60s 一次，15s 轮询之间
   // ETag 才能命中 304；用 now 等于每次都说“新数据”，条件请求永远失效。
-  const newest = data.hosts.reduce((max, h) => {
-    const t = Date.parse(String(h?.ts ?? ''))
-    return Number.isFinite(t) && t > max ? t : max
-  }, 0)
+  const newest = newestSampleTs(hosts)
   return {
     v: SNAPSHOT_VERSION,
     ts: isoNow(),
     attemptedAt: isoNow(),
-    dataTs: newest ? new Date(newest).toISOString() : isoNow(),
+    // 空源不伪造“刚采到”：没有样本就是 dataTs:null（卡片显示空态），不是 now。
+    dataTs: newest ? new Date(newest).toISOString() : null,
     data,
     error: null,
     stale: false,
@@ -4017,7 +4020,8 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
           return
         }
         if (method === 'PUT' && path === '/dashboards/probe-targets') {
-          const body = await readJsonBody(req)
+          const { body, tooLarge } = await readJsonBodyLimited(req, PROBE_TARGETS_BODY_LIMIT)
+          if (tooLarge) { sendJson(res, 413, { ok: false, error: '请求体过大（上限 64 KB）' }); return }
           // revision 可选：带上即启用『乐观并发』（不匹配回 409 + 当前值），
           // 不带保持旧的最后写入者获胜语义（老客户端不受影响）。
           const saved = saveProbeTargets(body.targets, body.revision)
@@ -4056,7 +4060,8 @@ const fleetAdapter = { get: async () => fleetSnapshot(), snapshot: () => fleetSn
           return
         }
         if (method === 'PUT' && path === '/dashboards/widgets') {
-          const body = await readJsonBody(req)
+          const { body, tooLarge } = await readJsonBodyLimited(req, WIDGETS_BODY_LIMIT)
+          if (tooLarge) { sendJson(res, 413, { ok: false, error: '请求体过大（上限 256 KB）' }); return }
           const widgets = Array.isArray(body.widgets) ? body.widgets : (Array.isArray(body) ? body : [])
           const extraEndpoints = new Set(widgetRegistry.listWidgets().map((w) => w.endpoint))
           const saved = saveWidgets(widgets, body.revision, extraEndpoints, widgetRegistry.listWidgets())

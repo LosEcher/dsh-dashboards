@@ -69,6 +69,10 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 > 会先落 `probe-targets.json.bak-<yyyymmdd-HHMMSS>`（与 `widgets.json.bak-*` 同惯例）。
 > 判"某个插件路由是否免鉴权"请用 GET/OPTIONS，**不要**用有副作用的 PUT。
 
+> 写路由 body 上限（2026-12-10 评审）：`PUT /dashboards/widgets` **256 KB**、
+> `PUT /dashboards/probe-targets` **64 KB**，超限回 **413** 且不落盘；
+> mirror 反代 64 KB、host-restart 4 KB 是另外两道独立上限。
+
 ### 设备与软件看板（fleet-inventory，2026-12-09）
 
 数据面**不在本插件**：dsfolder 的 `scripts/fleet-probe/` 在三台机各自 300s 产出

@@ -241,6 +241,12 @@ test('host 冒烟：真实宿主库加载入口 + 路由注册 + P0 行为', { s
     assert.equal(resetP.status, 200)
     assert.equal(resetP.json.reset, true)
 
+    // ── 2026-12-10 评审：写路由 body 上限（413，且不落盘）──
+    const hugeW = await callRoute(dash, '/dashboards/widgets', 'PUT', { widgets: [], pad: 'x'.repeat(300 * 1024) })
+    assert.equal(hugeW.status, 413)
+    const hugeP = await callRoute(dash, '/dashboards/probe-targets', 'PUT', { targets: [], pad: 'x'.repeat(80 * 1024) })
+    assert.equal(hugeP.status, 413)
+
     // ── P0-4 sanity + P0-5 stale 观测面 ──
     const st = await callRoute(dash, '/dashboards/status')
     assert.equal(st.status, 200)
