@@ -411,6 +411,19 @@
   text-align: right;
 }
 
+/* 表格里的链接 cell（{text, href}，仅绝对 http(s)，2026-12-10）：
+   继承单元格文字颜色，只加下划线 —— 不用主题 accent 色，避免一行里多个外链
+   抢走状态文字的注意力。 */
+.cellLink {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cellLink:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;

@@ -109,9 +109,14 @@ GET/PUT /dashboards/probe-targets  服务探活目标（PUT 带 {targets:[…], 
 | `fleet-trend` | fleet | fleetTrend | `/dashboards/inventory/history` | 120s | 每台一条 CPU/内存/磁盘 24h 曲线（null 断档不直连） |
 | `agent-inventory` | software | table | `/dashboards/inventory/agents` | 120s | 插件表只看 `enabled`；7×3 Agent 矩阵与计数表恒显；可展开全部 |
 
-`TableCard` 的单元格是 `string | number | boolean | null`，或 `{text, status}`（`status` 走 StateDot：
+`TableCard` 的单元格是 `string | number | boolean | null`，或 `{text, status, href}`（`status` 走 StateDot：
 `done/warning/error/idle`）；缺值一律 `—`。`dshPlugins` 只透出 `name/version/enabled/source`，
 **不渲染本机绝对路径**（采集层的 `spec` 字段在端点里被丢弃）。
+
+**链接 cell（2026-12-10，`lib/link-cell.mjs` + `test/link-cell.test.mjs`）**：`{text, href}`
+（`label` 可代替 `text`）渲染成 `<a target="_blank" rel="noopener noreferrer">`；href 只放行
+**绝对 `http(s)`**，`javascript:`/`data:`/`mailto:`/`//host`/相对路径/带空白一律拒绝并回落为纯文本
+（文字不隐藏）。判定是纯函数，第三方注册卡按同一份语义产出链接，不在前端手写第二套规则。
 
 2026-12-10 起，服务状态按**作业自己登记的 `exitSemantics.okCodes`** 解释（采集端实现）：
 登记过的非零是业务判决（`reported`），0 = `exited`；未登记的 `2` = `inconclusive`、负数 = `killed`，

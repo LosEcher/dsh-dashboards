@@ -18,6 +18,9 @@ import { snapshotBanner } from '../../lib/banner.mjs'
 // 在 JSX 里手写一张 map 就只能靠肉眼维护。
 import { groupWidgets } from '../../lib/groups.mjs'
 import { buildStrip } from '../../lib/summary.mjs'
+// 表单元格语义（cell 判定/显示文本/可点链接白名单）是契约，纯函数在 lib/ 且有 test/：
+// 第三方插件产出 {text, href}，这里只认绝对 http(s)，其余按纯文本渲染。
+import { cellText, isCell, safeHref } from '../../lib/link-cell.mjs'
 import css from './DashboardView.module.css'
 
 /** 卡片正文超过这个高度就折叠（实测：执行节点 651px、节点信誉 740px）。
@@ -1254,13 +1257,14 @@ function FleetTrendCard({ data }: { data: unknown }) {
 
 /** ── 通用表卡（type 'table'，2026-12-09 设备与软件看板） ──────────────
  * 契约（host 侧 collectInventory*）：data.tables = [{name,title,columns,rows}]，
- * 单元格是 string | number | boolean | null，或 {text, status}（status 走 StateDot）。
+ * 单元格是 string | number | boolean | null，或 {text, status, href}（status 走 StateDot；
+ * href 只认绝对 http(s)，见 lib/link-cell.mjs → 其余按纯文本渲染）。
  * 缺值一律 '—'；主机三态（ok/missing/stale/error）在顶部 chips 里说清楚，
  * **不把未采集画成 0**。services 默认只看 key/failed，插件表默认只看 enabled，
  * 都能一键展开全部（本地状态，不写 store）。
  */
 interface TableColumn { key: string; label: string; align?: 'left' | 'right' }
-interface TableCell { text: string; status?: string }
+interface TableCell { text?: string; label?: string; status?: string; href?: string }
 interface TableRow { [key: string]: string | number | boolean | null | undefined | TableCell }
 interface TableSpec { name: string; title?: string; columns: TableColumn[]; rows: TableRow[] }
 interface HostState {
@@ -1300,8 +1304,8 @@ function labelOf(v: string, t: (k: string) => string): string {
   return label === key ? v : label
 }
 
-const isCell = (v: unknown): v is TableCell =>
-  !!v && typeof v === 'object' && typeof (v as TableCell).text === 'string'
+// isCell / cellText / safeHref 的实现在 lib/link-cell.mjs（同一份被 test/ 咬住），
+// 渲染层只负责把它们接到 DOM 上。
 
 const dotForCell = (status?: string): StateDotState => {
   if (status === 'done' || status === 'ok' || status === 'running') return 'done'
@@ -1309,13 +1313,6 @@ const dotForCell = (status?: string): StateDotState => {
   if (status === 'warning' || status === 'stale' || status === 'warn') return 'warning'
   // 判不了 / 未登记 / 已终止 / 从未跑 / 未启用：灰点，明确“不是故障，也不是正常”。
   return 'idle'
-}
-
-const cellText = (v: TableRow[string]): string => {
-  if (v == null) return '—'
-  if (typeof v === 'boolean') return v ? '✓' : '—'
-  if (isCell(v)) return v.text
-  return String(v)
 }
 
 function HostChips({ hosts, t }: { hosts?: HostState[]; t: (k: string) => string }) {
@@ -1435,13 +1432,18 @@ function TableCard({ data, widgetId, t }: { data: unknown; widgetId: string; t: 
                       const statusText = isStatusCol && typeof v === 'string' ? v : undefined
                       const status = statusText ?? (isCell(v) ? v.status : undefined)
                       const display = statusText ? labelOf(statusText, t) : cellText(v)
+                      // {text, href}：只有绝对 http(s) 才变链接（safeHref 白名单）；
+                      // 非法 href 不隐藏文字、也不渲染半个链接 —— 仍走纯文本。
+                      const href = isCell(v) ? safeHref(v.href) : null
                       const cls = statusText === 'failed' || statusText === 'error' ? css.errText
                         : statusText === 'running' ? css.okText
                           : statusText ? css.muted : undefined
                       return (
                         <td key={c.key} className={c.align === 'right' ? css.num : undefined}>
                           {status ? <span className={css.rowDot}><StateDot state={dotForCell(status)} size={8} /></span> : null}
-                          <span className={cls}>{display}</span>
+                          {href
+                            ? <a className={css.cellLink} href={href} target="_blank" rel="noopener noreferrer">{display}</a>
+                            : <span className={cls}>{display}</span>}
                         </td>
                       )
                     })}
