@@ -1288,21 +1288,48 @@ async function collectMacos(cfg) {
 /** ── 服务探活 ────────────────────────────────────────────────────────
  * 2026-08-19 P2：状态三分——ok(<400) / degraded(4xx) / down(≥500 或不可达)；
  * HEAD 405（方法不允许）自动降级 GET 复测（服务在但 HEAD 未实现）。
+ *
+ * 2026-12-10（P0-8）：单次 3s 超时会被**宿主自身的瞬时卡顿**放大成“服务挂了”
+ * （实测 02:56 本机 load 68 时 dsh-web/los-gateway 同拍判 unreachable，4 分钟后自愈）。
+ * 现在：整轮共享 9s 绝对预算；传输失败重试一次；连续两轮失败才 `confirmed`。
+ * 状态条只对 confirmed 判红，首轮失败显示“疑似”。
  */
-async function tryProbe(url, method) {
+const PROBE_BUDGET_MS = 9000
+const PROBE_ATTEMPT_MS = 3000
+const PROBE_RETRY_DELAY_MS = 250
+/** 失败状态（按 name+地址，不按名字：换地址要重新算）。 */
+const probeFailureState = new Map()
+
+function probeKey(t) {
+  return `${t.name}|${t.url ?? `${t.host ?? '127.0.0.1'}:${t.port ?? ''}`}`
+}
+function probeRemaining(deadline) {
+  return Math.max(0, deadline - Date.now())
+}
+
+async function tryProbe(url, method, deadline) {
+  const budget = Math.min(PROBE_ATTEMPT_MS, probeRemaining(deadline))
+  if (budget < 200) return null
   try {
-    return await fetch(url, { method, signal: AbortSignal.timeout(3000) })
+    return await fetch(url, { method, signal: AbortSignal.timeout(budget) })
   } catch {
     return null
   }
 }
 
-async function probeOne(target) {
+async function probeOne(target, deadline = Date.now() + PROBE_BUDGET_MS) {
   const started = Date.now()
   if (target.url) {
-    const head = await tryProbe(target.url, 'HEAD')
-    const res = head?.status === 405 ? await tryProbe(target.url, 'GET') : head
-    if (!res) return { name: target.name, ok: false, degraded: false, detail: 'unreachable', latencyMs: Date.now() - started }
+    let res = await tryProbe(target.url, 'HEAD', deadline)
+    // 只对**传输失败**重试一次；4xx/5xx 是服务自己的答复，不重试。
+    if (!res && probeRemaining(deadline) > 800) {
+      await sleep(PROBE_RETRY_DELAY_MS)
+      res = await tryProbe(target.url, 'HEAD', deadline)
+    }
+    if (res?.status === 405) res = await tryProbe(target.url, 'GET', deadline)
+    if (!res) {
+      return { name: target.name, ok: false, degraded: false, detail: probeRemaining(deadline) < 200 ? 'budget exhausted' : 'unreachable', latencyMs: Date.now() - started }
+    }
     const status = res.status
     return {
       name: target.name,
@@ -1314,12 +1341,14 @@ async function probeOne(target) {
   }
   if (target.port) {
     const host = target.host ?? '127.0.0.1'
+    const budget = Math.min(PROBE_ATTEMPT_MS, probeRemaining(deadline))
+    if (budget < 200) return { name: target.name, ok: false, degraded: false, detail: 'budget exhausted', latencyMs: Date.now() - started }
     return await new Promise((resolve) => {
       const sock = createConnection({ host, port: target.port })
       const timer = setTimeout(() => {
         sock.destroy()
         resolve({ name: target.name, ok: false, degraded: false, detail: 'timeout', latencyMs: Date.now() - started })
-      }, 3000)
+      }, budget)
       sock.once('connect', () => {
         clearTimeout(timer)
         sock.end()
@@ -1340,7 +1369,19 @@ async function collectProbe(cfg) {
     return { enabled: false, reason: '探活出网已关闭（Config.egress.probe=false）', total: 0, ok: 0, degraded: 0, down: 0, results: [] }
   }
   const targets = loadProbeTargets(cfg)
-  const results = await Promise.all(targets.map((t) => probeOne(t)))
+  const deadline = Date.now() + PROBE_BUDGET_MS
+  const results = await Promise.all(targets.map(async (t) => {
+    const r = await probeOne(t, deadline)
+    const key = probeKey(t)
+    if (r.ok || r.degraded) {
+      probeFailureState.delete(key)
+      return { ...r, consecutiveFails: 0, since: null, confirmed: false }
+    }
+    const prev = probeFailureState.get(key) ?? { fails: 0, since: null }
+    const next = { fails: prev.fails + 1, since: prev.since ?? new Date().toISOString() }
+    probeFailureState.set(key, next)
+    return { ...r, consecutiveFails: next.fails, since: next.since, confirmed: next.fails >= 2 }
+  }))
   const ok = results.filter((r) => r.ok).length
   const degraded = results.filter((r) => r.degraded).length
   return { enabled: true, total: results.length, ok, degraded, down: results.length - ok - degraded, results }

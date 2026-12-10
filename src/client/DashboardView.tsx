@@ -1066,6 +1066,10 @@ interface ListRow {
   status?: string; latency?: number; uptime?: number; active?: boolean
   /** 调度面行（2026-12-10）：ok|warn|error|unknown；缺省时回退 ok/degraded。 */
   state?: string
+  /** 探活（P0-8）：首轮失败 confirmed=false，只算疑似。 */
+  confirmed?: boolean
+  since?: string | null
+  consecutiveFails?: number
 }
 
 
@@ -1191,7 +1195,9 @@ function ListCard({ data, t }: { data: unknown; t: (k: string) => string }) {
                 <span className={rowCls(r)}>{rowText(r)}</span>
               </td>
               <td className={css.num}>{typeof r.latencyMs === 'number' && r.latencyMs >= 0 ? `${r.latencyMs}ms` : '—'}</td>
-              <td className={`${css.muted} ${css.wrap}`}>{r.detail ?? '—'}</td>
+              <td className={`${css.muted} ${css.wrap}`}>
+                {r.detail ?? '—'}{r.confirmed === false ? ` · ${t('svc.suspected')}` : ''}
+              </td>
             </tr>
           ))}
         </tbody>

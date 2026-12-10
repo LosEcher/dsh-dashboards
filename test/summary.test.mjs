@@ -42,13 +42,25 @@ test('host：健康是绿、守护不健康是黄、ok=false 是红', () => {
   assert.equal(hostFact(null), null)
 })
 
-test('probe：挂一个就红，只降级是黄，未启用是灰', () => {
+test('probe：挂一个就红，只降级是黄，未启用是灰；首轮失败只算疑似', () => {
   assert.equal(probeFact({ enabled: true, total: 4, ok: 4, degraded: 0, down: 0 }).state, 'done')
   assert.equal(probeFact({ enabled: true, total: 4, ok: 3, degraded: 1, down: 0 }).state, 'warning')
   const down = probeFact({ enabled: true, total: 4, ok: 2, degraded: 1, down: 1 })
   assert.equal(down.state, 'error')
   assert.equal(down.value, '2/4')
   assert.match(down.hint, /1 挂/)
+  // P0-8：单次超时（confirmed=false）只算疑似；连续两轮才红；旧数据（无字段）按已确认。
+  const suspected = probeFact({
+    enabled: true, total: 2, ok: 1, degraded: 0, down: 1,
+    results: [{ name: 'a', ok: true }, { name: 'b', ok: false, confirmed: false }],
+  })
+  assert.equal(suspected.state, 'warning')
+  assert.match(suspected.hint, /疑似/)
+  const confirmed = probeFact({
+    enabled: true, total: 2, ok: 1, degraded: 0, down: 1,
+    results: [{ name: 'a', ok: true }, { name: 'b', ok: false, confirmed: true }],
+  })
+  assert.equal(confirmed.state, 'error')
   assert.equal(probeFact({ enabled: false }).state, 'idle')
   assert.equal(probeFact({ enabled: true }), null)
 })
