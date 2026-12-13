@@ -5,7 +5,7 @@
  *
  * Theme-aware: only --dsw-alias-* design tokens (light/dark safe).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConvViewProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { MarkdownText, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -17,7 +17,10 @@ import { snapshotBanner } from '../../lib/banner.mjs'
 // 分组与状态条都是纯函数（在 lib/ 里、有 test/ 咬住）：分组决定首屏看到什么，
 // 在 JSX 里手写一张 map 就只能靠肉眼维护。
 import { groupWidgets } from '../../lib/groups.mjs'
-import { buildStrip } from '../../lib/summary.mjs'
+import { buildSnapshotStrip } from '../../lib/summary.mjs'
+import { readSnapshot } from '../../lib/read-snapshot.mjs'
+import { createSnapshotReader } from '../../lib/snapshot-reader.mjs'
+import { rebaseRemovals, rebaseTargets, summarizeTargetConflict, summarizeWidgetConflict, validTarget } from '../../lib/rebase-draft.mjs'
 // 表单元格语义（cell 判定/显示文本/可点链接白名单）是契约，纯函数在 lib/ 且有 test/：
 // 第三方插件产出 {text, href}，这里只认绝对 http(s)，其余按纯文本渲染。
 import { cellText, isCell, safeHref } from '../../lib/link-cell.mjs'
@@ -1699,10 +1702,10 @@ function phaseLabel(phase: string): string {
  * 它不是第二份真相：取数全部复用**同一份快照**里那 5 张卡的 data（lib/summary.mjs），
  * 数没有就渲染 `—`（灰点），不会把"读不到"画成"是 0"。
  */
-function SummaryStrip({ widgets, t }: { widgets: SnapshotWidget[]; t: (k: string) => string }) {
-  const dataById: Record<string, unknown> = {}
-  for (const w of widgets) dataById[w.id] = w.snap?.data
-  const facts = buildStrip(dataById)
+function SummaryStrip({ widgets, t, refreshFailed }: { widgets: SnapshotWidget[]; t: (k: string) => string; refreshFailed: boolean }) {
+  const facts = buildSnapshotStrip(widgets, refreshFailed).map(fact => ({
+    ...fact, hint: fact.banner ? bannerText(fact.banner, t) : fact.hint,
+  }))
   return (
     <div className={css.strip} role="list" aria-label={t('strip.label')}>
       {facts.map((f) => (
@@ -1823,14 +1826,27 @@ interface SnapshotWidget extends WidgetConfig {
   snap?: Snapshot
 }
 
+function validWidgetConfig(value: { widgets: WidgetConfig[]; revision: number }): boolean {
+  return Number.isSafeInteger(value.revision) && value.revision >= 0 && Array.isArray(value.widgets)
+    && value.widgets.every(widget => typeof widget?.id === 'string' && typeof widget.endpoint === 'string')
+}
+
+async function readProbeConfig() {
+  const response = await fetch('/dashboards/probe-targets', { signal: AbortSignal.timeout(8000) })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  const config = await response.json() as { targets: ProbeTarget[]; source?: string; revision: number }
+  if (!Array.isArray(config.targets) || !config.targets.every(validTarget)
+    || !Number.isSafeInteger(config.revision) || config.revision < 0) throw new Error('探针配置或版本无效')
+  return config
+}
+
 export function DashboardView(props: ConvViewProps): React.JSX.Element {
   const { t } = props as { t?: (k: string) => string }
   const localeT = (k: string) => (t ? t(k) : k)
   const [widgets, setWidgets] = useState<SnapshotWidget[] | null>(null)
   const [configError, setConfigError] = useState<string | null>(null)
-  const [reloadKey, setReloadKey] = useState(0)
-  // 最近一次成功的数据（fetch 瞬时失败时保留旧数据渲染，不整页红字）
-  const widgetsRef = useRef<SnapshotWidget[] | null>(null)
+  const [lastChecked, setLastChecked] = useState<string | null>(null)
+  const snapshotReader = useRef<ReturnType<typeof createSnapshotReader> | null>(null)
 
   // ── 分组（段）+ 展开态：首屏只展开第一段，其余收起；展开集合记 localStorage ──
   // 分组是纯函数（lib/groups.mjs，带 test/）：卡片 id → 段是契约，不是样式。
@@ -1866,14 +1882,33 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
   // 读到的 revision 后，host 侧发现不匹配即回 409，我们提示重新打开而不是静默覆盖。
   const [probeRevision, setProbeRevision] = useState<number>(0)
   const [widgetsRevision, setWidgetsRevision] = useState<number>(0)
+  const [editWidgets, setEditWidgets] = useState<WidgetConfig[] | null>(null)
+  const [widgetsSaved, setWidgetsSaved] = useState(false)
+  const [conflict, setConflict] = useState(false)
+  const [conflictSummary, setConflictSummary] = useState<Record<string, {
+    local: string[]; remote: string[]; overlap: string[]
+  } | null> | null>(null)
+  const editGeneration = useRef(0)
+  const originalTargets = useRef<ProbeTarget[]>([])
+  const editReady = editWidgets !== null && probeTargets !== null && !conflict
   const [editMsg, setEditMsg] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [addName, setAddName] = useState('')
   const [addUrl, setAddUrl] = useState('')
   const [addPort, setAddPort] = useState('')
 
-  const toggleEdit = async () => {
-    if (editing) {
+  const toggleEdit = async (recover = false) => {
+    if (saving || (recover && !conflict)) return
+    const generation = ++editGeneration.current
+    setConflictSummary(null)
+    if (recover) {
+      setSaving(true)
+    } else {
+      setEditWidgets(null)
+      setWidgetsSaved(false)
+      setConflict(false)
+    }
+    if (editing && !recover) {
       setEditing(false)
       setRemovedIds(new Set())
       setProbeTargets(null)
@@ -1887,18 +1922,42 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
     try {
       // widget revision 不在 snapshot 载荷里（保持快照小），进编辑面板时单独取一次
       const wRes = await fetch('/dashboards/widgets', { signal: AbortSignal.timeout(8000) })
-      if (wRes.ok) {
-        const wd = await wRes.json() as { revision?: number }
-        if (typeof wd.revision === 'number') setWidgetsRevision(wd.revision)
+      if (!wRes.ok) throw new Error(`widgets HTTP ${wRes.status}`)
+      const wd = await wRes.json() as { widgets: WidgetConfig[]; revision: number }
+      if (generation !== editGeneration.current) return
+      if (!validWidgetConfig(wd)) throw new Error('卡片配置或版本无效')
+      const d = await readProbeConfig()
+      if (generation !== editGeneration.current) return
+      let targets = d.targets
+      if (recover) {
+        const removals = rebaseRemovals(editWidgets ?? [], removedIds, wd.widgets)
+        const merged = probeDirty ? rebaseTargets(originalTargets.current, probeTargets ?? [], d.targets) : d.targets
+        if (!removals || !merged) {
+          const base = editWidgets ?? []
+          setConflictSummary({
+            卡片: summarizeWidgetConflict(base, base.filter(widget => !removedIds.has(widget.id)), wd.widgets),
+            探针: summarizeTargetConflict(originalTargets.current, probeDirty ? probeTargets ?? [] : originalTargets.current, d.targets),
+          })
+          setEditMsg('同一项存在冲突、名称重复或合并会清空探针。原草稿仍在，请核对冲突项后取消并重新编辑。')
+          return
+        }
+        targets = merged
+        setRemovedIds(removals)
+        setProbeDirty(JSON.stringify(merged) !== JSON.stringify(d.targets))
+        setConflict(false)
+        setEditMsg(`已载入最新配置并恢复草稿，待移除 ${removals.size} 张卡片。请核对后保存。`)
+        void snapshotReader.current?.refresh()
       }
-      const res = await fetch('/dashboards/probe-targets', { signal: AbortSignal.timeout(8000) })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const d = await res.json() as { targets?: ProbeTarget[]; source?: string; revision?: number }
-      setProbeTargets(d.targets ?? [])
+      originalTargets.current = d.targets
+      setEditWidgets(wd.widgets)
+      setWidgetsRevision(wd.revision)
+      setProbeTargets(targets)
       setProbeSource(d.source ?? 'default')
-      if (typeof d.revision === 'number') setProbeRevision(d.revision)
+      setProbeRevision(d.revision)
     } catch (e) {
-      setEditMsg(`探针目标读取失败: ${String(e)}`)
+      if (generation === editGeneration.current) setEditMsg(`配置读取失败，${recover ? '原草稿仍在，可重试' : '请取消后重新编辑'}：${String(e)}`)
+    } finally {
+      if (recover) setSaving(false)
     }
   }
 
@@ -1917,9 +1976,12 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
     const url = addUrl.trim()
     const port = addPort.trim()
     if (!url && !port) { setEditMsg('URL 或端口至少填一项'); return }
+    if (url && port) { setEditMsg('URL 和端口请只填一项'); return }
+    if (probeTargets?.some(target => target.name === name)) { setEditMsg('探针名称已存在'); return }
     const t: ProbeTarget = { name }
     if (url) t.url = url
     if (port) t.port = Number(port)
+    if (!validTarget(t)) { setEditMsg('端口必须是 1 至 65535 的整数'); return }
     setProbeTargets((prev) => [...(prev ?? []), t])
     setProbeDirty(true)
     setAddName(''); setAddUrl(''); setAddPort('')
@@ -1932,6 +1994,7 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
   }
 
   const resetProbe = async () => {
+    if (!editReady || saving) return
     setSaving(true)
     try {
       const res = await fetch('/dashboards/probe-targets', {
@@ -1941,16 +2004,28 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
         signal: AbortSignal.timeout(8000),
       })
       if (res.status === 409) {
-        setEditMsg('探针目标已被其他窗口修改，请关闭编辑面板后重新打开再试')
+        setConflict(true)
+        setEditMsg('探针目标已被其他窗口修改，重置未执行。请先核对最新配置。')
         return
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const d = await res.json() as { targets?: ProbeTarget[]; revision?: number }
-      setProbeTargets(d.targets ?? [])
-      setProbeSource('default')
+      const receipt = await res.json()
+      if (receipt.ok !== true || receipt.reset !== true || receipt.revision !== 0 || !Array.isArray(receipt.targets) || receipt.targets.length !== 0) {
+        throw new Error('未收到有效的探针重置确认')
+      }
       setProbeDirty(false)
-      if (typeof d.revision === 'number') setProbeRevision(d.revision)
-      setEditMsg('已重置为默认探针目标')
+      void snapshotReader.current?.afterSave()
+      try {
+        const config = await readProbeConfig()
+        setProbeTargets(config.targets)
+        originalTargets.current = config.targets
+        setProbeSource(config.source ?? 'default')
+        setProbeRevision(config.revision)
+        setEditMsg('重置已确认，已读取当前探针目标')
+      } catch (error) {
+        setConflict(true)
+        setEditMsg(`重置已确认，当前配置读取失败，显示的是重置前的列表，请重新载入：${String(error)}`)
+      }
     } catch (e) {
       setEditMsg(`重置失败: ${String(e)}`)
     } finally {
@@ -1959,11 +2034,18 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
   }
 
   const saveAll = async () => {
+    if (!editReady || saving || !editWidgets || !probeTargets) return
+    if (probeDirty && probeTargets.length === 0) {
+      setEditMsg('请添加探针目标，或单独使用「重置为默认」。')
+      return
+    }
     setSaving(true)
     setEditMsg(null)
+    let committed = false
+    let section = '卡片配置'
     try {
-      if (removedIds.size > 0 && widgets) {
-        const remaining = widgets.filter((w) => !removedIds.has(w.id))
+      if (removedIds.size > 0) {
+        const remaining = editWidgets.filter(widget => !removedIds.has(widget.id))
         const res = await fetch('/dashboards/widgets', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1971,14 +2053,23 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
           signal: AbortSignal.timeout(8000),
         })
         if (res.status === 409) {
-          setEditMsg('widget 配置已被其他窗口修改，请关闭编辑面板后重新打开再试')
+          setConflict(true)
+          setEditMsg('卡片配置已被其他窗口修改，请先核对最新配置。')
           return
         }
         if (!res.ok) throw new Error(`widgets HTTP ${res.status}`)
-        const wd = await res.json() as { revision?: number }
-        if (typeof wd.revision === 'number') setWidgetsRevision(wd.revision)
+        const wd = await res.json() as { ok: boolean; revision: number; widgets: WidgetConfig[] }
+        if (wd.ok !== true || !validWidgetConfig(wd)) {
+          throw new Error('未收到有效的卡片保存确认')
+        }
+        committed = true
+        setWidgetsSaved(true)
+        setWidgetsRevision(wd.revision)
+        setEditWidgets(wd.widgets)
+        setRemovedIds(new Set())
       }
-      if (probeDirty && probeTargets) {
+      if (probeDirty) {
+        section = '探针目标'
         const res = await fetch('/dashboards/probe-targets', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
@@ -1986,22 +2077,25 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
           signal: AbortSignal.timeout(8000),
         })
         if (res.status === 409) {
-          setEditMsg('探针目标已被其他窗口修改，请关闭编辑面板后重新打开再试')
+          setConflict(true)
+          setEditMsg('探针目标已被其他窗口修改，请先核对最新配置。')
           return
         }
         if (!res.ok) throw new Error(`probe-targets HTTP ${res.status}`)
-        const pd = await res.json() as { revision?: number }
-        if (typeof pd.revision === 'number') setProbeRevision(pd.revision)
+        const pd = await res.json() as { ok: boolean; revision: number; targets: ProbeTarget[] }
+        if (pd.ok !== true || !Number.isSafeInteger(pd.revision) || pd.revision < 0 || !Array.isArray(pd.targets)
+          || pd.targets.length !== probeTargets.length || !pd.targets.every(validTarget)) throw new Error('未收到有效的探针保存确认')
+        committed = true
       }
       setEditing(false)
       setRemovedIds(new Set())
       setProbeTargets(null)
       setProbeDirty(false)
       setAddName(''); setAddUrl(''); setAddPort('')
-      setReloadKey((k) => k + 1)
     } catch (e) {
-      setEditMsg(`保存失败: ${String(e)}`)
+      setEditMsg(`${section}保存未确认，草稿已保留：${String(e)}`)
     } finally {
+      if (committed) void snapshotReader.current?.afterSave()
       setSaving(false)
     }
   }
@@ -2013,34 +2107,17 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
   // 只有从未拿到数据才整页报错；host 侧 get() 已改 stale-while-revalidate（≤2.5s 响应），
   // 此超时仅为兜底。
   useEffect(() => {
-    let alive = true
+    const reader = createSnapshotReader(readSnapshot, (next: { widgets: SnapshotWidget[] } | null) => {
+      if (next) setWidgets(next.widgets)
+      setLastChecked(new Date().toLocaleString())
+      setConfigError(null)
+    }, (error: unknown) => setConfigError(String(error)))
+    snapshotReader.current = reader
     let timer: ReturnType<typeof setInterval> | null = null
-    let etag: string | null = null
-    const load = async () => {
-      try {
-        // 条件请求：数据身份没变时宿主回 304（100KB+ 不重复传），保留当前 widgets。
-        const res = await fetch('/dashboards/snapshot', {
-          headers: etag ? { 'if-none-match': etag } : undefined,
-          signal: AbortSignal.timeout(15000),
-        })
-        if (res.status === 304) return
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        const next = res.headers.get('etag')
-        if (next) etag = next
-        const d = await res.json() as { widgets?: SnapshotWidget[] }
-        if (alive) {
-          widgetsRef.current = d.widgets ?? []
-          setWidgets(widgetsRef.current)
-          setConfigError(null)
-        }
-      } catch (e) {
-        if (alive && !widgetsRef.current?.length) setConfigError(String(e))
-      }
-    }
     const sync = () => {
       if (document.visibilityState === 'visible') {
-        void load()
-        if (!timer) timer = setInterval(() => { void load() }, 15000)
+        void reader.load()
+        if (!timer) timer = setInterval(() => { void reader.load() }, 15000)
       } else if (timer) {
         clearInterval(timer)
         timer = null
@@ -2049,18 +2126,19 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
     sync()
     document.addEventListener('visibilitychange', sync)
     return () => {
-      alive = false
+      snapshotReader.current = null
+      reader.dispose()
       if (timer) clearInterval(timer)
       document.removeEventListener('visibilitychange', sync)
     }
-  }, [reloadKey])
+  }, [])
 
   const allOpen = grouped.length > 0 && grouped.every((g) => openSet.has(g.key))
   return (
     <div className={css.root}>
       <header className={css.header}>
         <span className={css.title}>📊 {localeT('view.dashboard')}</span>
-        <button className={css.btn} onClick={() => setReloadKey((k) => k + 1)} aria-label="刷新">↻</button>
+        <button className={css.btn} onClick={() => { void snapshotReader.current?.refresh() }} aria-label={localeT('refresh')}>↻</button>
         {grouped.length > 1 ? (
           <button className={css.btn} onClick={() => setAllGroups(!allOpen)} aria-label={allOpen ? localeT('group.collapseAll') : localeT('group.expandAll')}>
             {allOpen ? localeT('group.collapseAll') : localeT('group.expandAll')}
@@ -2068,8 +2146,8 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
         ) : null}
         {editing ? (
           <>
-            <button className={`${css.btn} ${css.btnPrimary}`} onClick={() => void saveAll()} disabled={saving}>
-              {saving ? '保存中…' : '保存'}
+            <button className={`${css.btn} ${css.btnPrimary}`} onClick={() => void saveAll()} disabled={saving || !editReady}>
+              {saving ? (conflict ? '读取中…' : '保存中…') : '保存'}
             </button>
             <button className={css.btn} onClick={() => void toggleEdit()} disabled={saving}>取消</button>
           </>
@@ -2081,40 +2159,57 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
         <section className={css.editPanel}>
           <div className={css.editPanelHead}>
             <span className={css.editPanelTitle}>服务探活目标</span>
+            {conflict && <button type="button" className={css.btn} disabled={saving} onClick={() => void toggleEdit(true)}>载入最新配置并恢复草稿</button>}
             <span className={css.muted}>
               来源: {probeSource === 'store' ? 'UI 编辑' : probeSource === 'config' ? '静态配置' : '默认'}
             </span>
           </div>
-          {probeTargets && probeTargets.length > 0 ? (
+          {probeTargets === null ? (
+            !editMsg && <p className={css.muted}>正在读取配置…</p>
+          ) : probeTargets.length > 0 ? (
             <div>
               {probeTargets.map((tg, i) => (
                 <div key={`${tg.name}-${i}`} className={css.targetRow}>
                   <span className={css.mono}>{tg.name}</span>
                   <span className={`${css.muted} ${css.targetAddr}`}>{tg.url ?? `${tg.host ?? '127.0.0.1'}:${tg.port}`}</span>
-                  <button type="button" className={css.removeBtn} onClick={() => removeTarget(i)} aria-label={`移除 ${tg.name}`}>✕</button>
+                  <button type="button" disabled={saving || !editReady} className={css.removeBtn} onClick={() => removeTarget(i)} aria-label={`移除 ${tg.name}`}>✕</button>
                 </div>
               ))}
             </div>
           ) : (
-            <p className={css.muted}>暂无探针目标（保存空列表将重置为默认）</p>
+            <p className={css.muted}>暂无探针目标。重置请使用「重置为默认」。</p>
           )}
           <div className={css.addForm}>
-            <input className={css.input} placeholder="名称" value={addName} onChange={(e) => setAddName(e.target.value)} />
-            <input className={css.input} placeholder="URL http://…" value={addUrl} onChange={(e) => setAddUrl(e.target.value)} />
-            <input className={css.input} placeholder="端口" type="number" min={1} max={65535} value={addPort} onChange={(e) => setAddPort(e.target.value)} />
-            <button type="button" className={css.btn} onClick={addTarget}>添加</button>
-            <button type="button" className={css.btn} onClick={() => void resetProbe()} disabled={saving}>重置为默认</button>
+            <input disabled={saving || !editReady} className={css.input} placeholder="名称" value={addName} onChange={(e) => setAddName(e.target.value)} />
+            <input disabled={saving || !editReady} className={css.input} placeholder="URL http://…" value={addUrl} onChange={(e) => setAddUrl(e.target.value)} />
+            <input disabled={saving || !editReady} className={css.input} placeholder="端口" type="number" min={1} max={65535} value={addPort} onChange={(e) => setAddPort(e.target.value)} />
+            <button type="button" className={css.btn} onClick={addTarget} disabled={saving || !editReady}>添加</button>
+            <button type="button" className={css.btn} onClick={() => void resetProbe()} disabled={saving || !editReady}>重置为默认</button>
           </div>
-          <p className={css.muted}>编辑模式下可点卡片右上角 ✕ 移除 widget；点「保存」一并生效。</p>
+          <p className={css.muted}>{widgetsSaved ? '卡片配置已保存，取消不会撤销已保存的更改。' : '点击卡片右上角 ✕ 标记移除。保存时先更新卡片，再更新探针目标。'}</p>
         </section>
       )}
-      {editMsg && <p className={css.hint}>{editMsg}</p>}
-      {configError && <p className={css.error}>⚠️ {configError}</p>}
+      {editMsg && <p role="status" className={css.hint}>{editMsg}</p>}
+      {conflict && conflictSummary && (
+        <section aria-label="配置差异" className={css.conflictSummary}>
+          <strong>配置差异（卡片 ID 和探针名称）</strong>
+          {Object.entries(conflictSummary).map(([label, summary]) => summary ? (
+            <Fragment key={label}>
+              {summary.local.length > 0 && <span>{label}本地：{summary.local.join('、')}</span>}
+              {summary.remote.length > 0 && <span>{label}远端：{summary.remote.join('、')}</span>}
+              {summary.overlap.length > 0 && <span>{label}重叠：{summary.overlap.join('、')}</span>}
+            </Fragment>
+          ) : <span key={label}>{label}：标识重复或无效，无法逐项比较。</span>)}
+        </section>
+      )}
+      {configError && <p role="status" className={css.error}>
+        {lastChecked ? localeT('banner.cached').replace('{time}', lastChecked) : localeT('banner.unavailable')} · {configError}
+      </p>}
       {!configError && !widgets && <p className={css.muted}>{localeT('pending')}</p>}
       {widgets && widgets.length === 0 && <p className={css.muted}>{localeT('widgets.empty')}</p>}
       {widgets && widgets.length > 0 && (
         <>
-          <SummaryStrip widgets={widgets} t={localeT} />
+          <SummaryStrip widgets={widgets} t={localeT} refreshFailed={configError !== null} />
           {grouped.map((g) => {
             // 编辑模式下强制展开：否则收起的段里那些卡根本点不到 ✕
             const open = editing || openSet.has(g.key)
@@ -2139,7 +2234,7 @@ export function DashboardView(props: ConvViewProps): React.JSX.Element {
                         widget={w}
                         snap={w.snap}
                         t={localeT}
-                        editing={editing}
+                        editing={editing && editReady && !saving && !!editWidgets?.some(widget => widget.id === w.id)}
                         removing={removedIds.has(w.id)}
                         onRemove={() => toggleRemove(w.id)}
                       />

@@ -162,6 +162,8 @@ export const zh = {
   'svc.suspected': '疑似（等下一轮确认）',
   'probe.disabled': '探活未启用',
   'banner.stale': '数据已过期（上次成功 {ago}）',
+  'banner.cached': '看板刷新失败，显示上次确认的快照（{time}）',
+  'banner.unavailable': '看板快照读取失败',
   'banner.timeout': '本次刷新超时，显示上次成功 {ago} 的数据',
   'banner.error': '采集失败：{error}（显示上次成功 {ago} 的数据）',
 }
@@ -321,6 +323,8 @@ export const en = {
   'svc.suspected': 'suspected (next round)',
   'probe.disabled': 'Probes disabled',
   'banner.stale': 'Data is stale (last success {ago})',
+  'banner.cached': 'Dashboard refresh failed; showing the snapshot last checked at {time}',
+  'banner.unavailable': 'Dashboard snapshot unavailable',
   'banner.timeout': 'Refresh timed out; showing data from {ago}',
   'banner.error': 'Collection failed: {error} (showing data from {ago})',
 }

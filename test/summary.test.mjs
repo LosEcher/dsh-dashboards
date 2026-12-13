@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildStrip, fmtUptime, hostFact, probeFact, schedulerFact, diskFact, netFact, STRIP_FACTS,
+  buildStrip, buildSnapshotStrip, fmtUptime, hostFact, probeFact, schedulerFact, diskFact, netFact, STRIP_FACTS,
 } from '../lib/summary.mjs'
 
 test('fmtUptime：渲染成词，负值/非数一律 —（时钟回拨不得出现 -3s）', () => {
@@ -113,6 +113,22 @@ test('net：ok 绿、degraded 黄、其它红；新鲜度不 ok 也降级成黄'
   assert.equal(netFact({ state: 'error' }).state, 'error')
   // 原始 state 词不被翻译藏起来
   assert.match(netFact({ state: 'degraded', freshness: 'ok' }).hint, /state=degraded/)
+})
+
+test('状态条与卡片共用过期、超时、失败语义，整页失败不沿用绿点', () => {
+  const widget = flags => ({ id: 'host-restart', snap: { data: HOST_OK, ...flags } })
+  const [fresh] = buildSnapshotStrip([widget({})])
+  assert.equal(fresh.state, 'done')
+  for (const [flags, kind] of [[{ stale: true }, 'stale'], [{ deadlineExceeded: true }, 'timeout'], [{ error: 'failed' }, 'error']]) {
+    const [cached] = buildSnapshotStrip([widget(flags)])
+    assert.equal(cached.state, 'warning')
+    assert.equal(cached.value, fresh.value)
+    assert.equal(cached.banner.kind, kind)
+  }
+  assert.equal(buildSnapshotStrip([widget({})], true)[0].state, 'warning')
+  assert.equal(buildSnapshotStrip([widget({ data: { ...HOST_OK, ok: false }, stale: true })])[0].state, 'error')
+  assert.equal(buildSnapshotStrip([], true)[0].state, 'idle')
+  assert.equal(buildSnapshotStrip([widget({})])[0].state, 'done')
 })
 
 test('buildStrip：固定 5 条、顺序稳定、缺数据是 — + 灰（不是 0）', () => {

@@ -673,6 +673,15 @@
   margin: 4px 0 8px;
 }
 
+.conflictSummary {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+
 .cardRemoving {
   opacity: 0.45;
   border-style: dashed;

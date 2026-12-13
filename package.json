@@ -11,7 +11,8 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:recovery": "node scripts/probe-dashboard-recovery.mjs"
   },
   "files": [
     "index.mjs",
