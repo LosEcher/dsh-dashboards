@@ -7,7 +7,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, utimesSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -135,7 +135,7 @@ test('aggregate skips unpriced routes but still counts tokens', () => {
 })
 
 test('incremental cache: 未变文件复用、变更文件重扫，聚合结果一致', () => {
-  const ts = 1787036400000
+  const ts = Date.now() - 3600_000
   const header = { type: 'request/header', time: ts, data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } } } }
   const msg = { type: 'assistant/message', time: ts, data: { usage: { inputTokens: 100_000, cacheReadTokens: 800_000, outputTokens: 50_000 } } }
   const root = makeFixture({ a: [header, msg] })
@@ -161,7 +161,7 @@ test('incremental cache: 未变文件复用、变更文件重扫，聚合结果�
 })
 
 test('增量缓存 24h 校准：--force-full 全量重扫且结果一致', () => {
-  const ts = 1787036400000
+  const ts = Date.now() - 3600_000
   const header = { type: 'request/header', time: ts, data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } } } }
   const msg = { type: 'assistant/message', time: ts, data: { usage: { inputTokens: 100_000, cacheReadTokens: 800_000, outputTokens: 50_000 } } }
   const root = makeFixture({ a: [header, msg], b: [header, msg] })
@@ -221,8 +221,59 @@ test('窗口预剪枝：mtime 早于 --from-ms 的文件跳过扫描，结果与
   }
 })
 
+test('裁剪历史桶后，近期查询命中，跨界查询重扫，旧版缓存不冒充完整结果', () => {
+  const recent = Date.now() - 3600_000
+  const old = recent - 100 * 86400_000
+  const root = makeFixture({ a: [HEADER(old), MSG(old), HEADER(recent), MSG(recent)] })
+  const cache = join(root, 'cache.json')
+  try {
+    const full = run(root)
+    assert.equal(full.totals.modelResponseCount, 2)
+    assert.deepEqual(runWithCache(root, cache).totals, full.totals)
+    const stored = readCache(cache)
+    const [entry] = Object.values(stored.files)
+    assert.equal(Object.keys(entry.perHour).length, 1)
+    assert.equal(entry.prunedThroughHour, Math.floor(old / 3600_000))
+    const narrow = runArgs(root, cache, ['--from-ms', String(recent)])
+    assert.equal(narrow.cacheReusedSessions, 1)
+    assert.equal(narrow.totals.modelResponseCount, 1)
+    const wide = runArgs(root, cache, ['--from-ms', String(old)])
+    assert.equal(wide.cacheReusedSessions, 0)
+    assert.deepEqual(wide.totals, full.totals)
+    assert.deepEqual(wide.byProviderModel, full.byProviderModel)
+    delete entry.prunedThroughHour
+    writeCache(cache, stored)
+    const legacy = runWithCache(root, cache)
+    assert.equal(legacy.cacheReusedSessions, 0)
+    assert.deepEqual(legacy.totals, full.totals)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('渐进落盘必须在本轮合并之后，不能漏掉第 64 个文件的历史桶', () => {
+  const old = Date.now() - 100 * 86400_000
+  const root = makeFixture({ original: [HEADER(old), MSG(old)] })
+  try {
+    for (let index = 1; index < 64; index++) {
+      const dir = join(root, 'ws', String(index))
+      mkdirSync(dir)
+      copyFileSync(join(root, 'ws', 'original', 'session.jsonl.zstd'), join(dir, 'session.jsonl.zstd'))
+    }
+    const full = run(root)
+    assert.equal(full.totals.modelResponseCount, 64)
+    const cached = runWithCache(root, join(root, 'cache.json'))
+    assert.deepEqual(cached.totals, full.totals)
+    assert.deepEqual(cached.byProviderModel, full.byProviderModel)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('轮转校准：被中断（部分条目已重扫）后下一拍接着扫，结果不重不漏且校准收敛', () => {
-  const root = makeFixture({ a: [HEADER(T_EVENT), MSG(T_EVENT)], b: [HEADER(T_EVENT), MSG(T_EVENT)], c: [HEADER(T_EVENT), MSG(T_EVENT)] })
+  const ts = Date.now() - 3600_000
+  const events = [HEADER(ts), MSG(ts)]
+  const root = makeFixture({ a: events, b: events, c: events })
   const cache = join(root, 'cache.json')
   try {
     const base = runWithCache(root, cache)

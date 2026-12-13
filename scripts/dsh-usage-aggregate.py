@@ -312,6 +312,7 @@ def save_cache(path, cache, seen_paths, now_ms, prune=True):
         for entry in files.values():
             per_hour = entry.get("perHour", {})
             for h in [k for k in per_hour if int(k) < cutoff]:
+                entry["prunedThroughHour"] = max(entry.get("prunedThroughHour", -1), int(h))
                 del per_hour[h]
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = path + ".tmp"
@@ -393,7 +394,8 @@ def main():
             entry = files_cache.get(path)
             if entry is not None:
                 in_cycle = calibrate_started is None or (entry.get("at") or 0) >= calibrate_started
-                if in_cycle and entry.get("mtimeMs") == key[0] and entry.get("size") == key[1]:
+                pruned_through = entry.get("prunedThroughHour", now_ms // HOUR_MS - CACHE_RETENTION_HOURS - 1)
+                if from_hour > pruned_through and in_cycle and entry.get("mtimeMs") == key[0] and entry.get("size") == key[1]:
                     per_hour = entry.get("perHour", {})
                     cache_reused += 1
                     reused = True
@@ -406,12 +408,8 @@ def main():
                 continue
             scanned_sessions += 1
             if files_cache is not None:
-                files_cache[path] = {"mtimeMs": key[0], "size": key[1], "at": now_ms, "perHour": per_hour}
+                files_cache[path] = {"mtimeMs": key[0], "size": key[1], "at": now_ms, "perHour": per_hour, "prunedThroughHour": -1}
                 flushed += 1
-                if flushed >= CACHE_FLUSH_EVERY_FILES:
-                    # 渐进落盘（prune=False：seen_paths 此刻还不完整）
-                    flushed = 0
-                    save_cache(args.cache, cache, seen_paths, now_ms, prune=False)
         # 窗口过滤（小时粒度）→ 合并进 totals / by_model / by_day
         for hour_str, hour_entry in per_hour.items():
             hour = int(hour_str)
@@ -427,6 +425,10 @@ def main():
                 # 成本归零时界面必须能直接说出是哪个 provider/model 没登记）
                 if mb["costUnknownCount"]:
                     unpriced_models.add(provider + "/" + model)
+
+        if flushed >= CACHE_FLUSH_EVERY_FILES:
+            flushed = 0
+            save_cache(args.cache, cache, seen_paths, now_ms, prune=False)
 
     if files_cache is not None:
         # 校准周期完成判定：保留条目全部在本周期内重扫过 ⇒ 记一次全量校准完成，
