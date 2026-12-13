@@ -199,7 +199,7 @@ test('primary：PUT probe-targets 空数组 = 重置，但删前必须落 .bak',
   const mod = await loadPlugin(home)
   const ctx = makeCtx()
   await withIntervalStub(async (calls) => {
-    mod.apply(ctx, { role: 'primary' })
+    mod.apply(ctx, { role: 'primary', egress: { probe: false } })
     assert.ok(calls.length > 0, 'primary 必须建立采集定时器（与 mirror 的 0 形成对照）')
   })
   const proxy = findRoute(ctx.webServer.routes, '/dashboards')
@@ -207,6 +207,7 @@ test('primary：PUT probe-targets 空数组 = 重置，但删前必须落 .bak',
   const body = JSON.parse(res.body)
   assert.equal(res.statusCode, 200)
   assert.equal(body.reset, true)
+  assert.equal(body.snap.data.enabled, false)
   assert.equal(existsSync(storeFile), false, '空数组语义就是删 store')
 
   const baks = readdirSync(storeDir).filter((f) => f.startsWith('probe-targets.json.bak-'))

@@ -138,7 +138,12 @@ const callRoute = async (route, url, method = 'GET', body) => {
 
 const findRoute = (routes, path) => routes.find((r) => r.path === path)
 
-test('host 冒烟：真实宿主库加载入口 + 路由注册 + P0 行为', { skip: HOST_ROOT ? false : '未找到宿主 node_modules（profile 未安装 @deepseek-ai/schemastery），跳过而非假装通过' }, async () => {
+test('host 冒烟：真实宿主库加载入口 + 路由注册 + P0 行为', { skip: HOST_ROOT ? false : '未找到宿主 node_modules（profile 未安装 @deepseek-ai/schemastery），跳过而非假装通过' }, async context => {
+  const requests = []
+  context.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push([options.method, String(url)])
+    return new Response(null, { status: 200 })
+  })
   const dshHome = mkdtempSync(join(process.env.TMPDIR ?? '/tmp', 'dsh-dash-smoke-'))
   // 预置一份 feed 报告，验证 truncated 字段真的按真实条数上报
   mkdirSync(join(dshHome, 'scheduler-reports'), { recursive: true })
@@ -183,6 +188,7 @@ test('host 冒烟：真实宿主库加载入口 + 路由注册 + P0 行为', { s
 
     // apply 不应抛（Config 校验 + 路由注册 + 定时器建立）
     mod.apply(ctx, {
+      probe: { targets: [{ name: 'config', url: 'https://probe.invalid/config' }] },
       packyProbe: { stateFile: packyState },
       surgeRep: { eventsFile: surgeEvents, stateFile: surgeState },
     })
@@ -232,7 +238,7 @@ test('host 冒烟：真实宿主库加载入口 + 路由注册 + P0 行为', { s
     assert.equal(p1.status, 200)
     assert.ok(['default', 'config', 'store'].includes(p1.json.source))
     assert.equal(typeof p1.json.revision, 'number')
-    const putP = await callRoute(dash, '/dashboards/probe-targets', 'PUT', { targets: [{ name: 'x', port: 1234 }], revision: p1.json.revision })
+    const putP = await callRoute(dash, '/dashboards/probe-targets', 'PUT', { targets: [{ name: 'x', url: 'https://probe.invalid/store' }], revision: p1.json.revision })
     assert.equal(putP.status, 200)
     assert.equal(putP.json.revision, 1)
     const staleP = await callRoute(dash, '/dashboards/probe-targets', 'PUT', { targets: [{ name: 'y', port: 4321 }], revision: 0 })
@@ -240,6 +246,7 @@ test('host 冒烟：真实宿主库加载入口 + 路由注册 + P0 行为', { s
     const resetP = await callRoute(dash, '/dashboards/probe-targets', 'PUT', { targets: [], revision: 1 })
     assert.equal(resetP.status, 200)
     assert.equal(resetP.json.reset, true)
+    assert.deepEqual(requests, [['HEAD', 'https://probe.invalid/store'], ['HEAD', 'https://probe.invalid/config']])
 
     // ── 2026-12-10 评审：写路由 body 上限（413，且不落盘）──
     const hugeW = await callRoute(dash, '/dashboards/widgets', 'PUT', { widgets: [], pad: 'x'.repeat(300 * 1024) })
