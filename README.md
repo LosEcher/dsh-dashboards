@@ -9,6 +9,17 @@ DSH 看板插件：**应用级面板**（中心列 `main` 里的一块，侧栏�
 - **Glances**（可选，默认关）：`brew install glances && glances -w` 后配置 `glances.url`
 - **feed 采集摘要**：读 `~/.dsh/scheduler-reports/feed-digest-*.md`（scheduler job「多平台 feed 采集摘要」落盘）最新 5 份，卡片内点击展开正文
 
+## 独立测试
+
+在干净检出中使用 Node.js 22 和 Python 3。`index.mjs` 在加载时就构建配置 schema，因此即使不启动 DSH，也需要安装宿主提供的 `@deepseek-ai/schemastery`。下列命令仅用于独立测试目录，不要在已链接宿主依赖的插件目录运行安装命令。
+
+```sh
+npm install --no-save --ignore-scripts --legacy-peer-deps @deepseek-ai/schemastery@3.19.0
+DSH_HOST_MODULES="$PWD" npm test
+```
+
+`DSH_HOST_MODULES` 指向含 `node_modules` 的目录，让入口和镜像测试用真实 schema 库及模拟路由运行。轮询测试使用受控时钟检查等待上限和采集超时，不依赖宿主进程维持事件循环。
+
 ## 架构
 
 - **host 半包**（`index.mjs`）：`ctx.webServer` 挂 `/dashboards/*` 同源聚合 API；每后端独立轮询缓存（single-flight）；los 双 token 解析链（Bearer 用量 + `x-los-operator-token` 节点，均不写明文，从环境/credentials/losEnvFile 读取）；widget 配置存 `~/.dsh/storages/dsh-dashboards/widgets.json`（PUT 校验 endpoint 白名单防注入）。

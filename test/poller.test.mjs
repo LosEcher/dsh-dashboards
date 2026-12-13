@@ -37,7 +37,8 @@ test('get: 新鲜快照直接返回，不触发 collect', async () => {
   assert.equal(calls, 1)
 })
 
-test('get: 过期 + 慢 collect → ≤cap 返回旧快照（stale-while-revalidate）', async () => {
+test('get: 过期 + 慢 collect → ≤cap 返回旧快照（stale-while-revalidate）', async context => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   let calls = 0
   let gate = null
   const p = makePoller({
@@ -50,12 +51,17 @@ test('get: 过期 + 慢 collect → ≤cap 返回旧快照（stale-while-revalid
     },
   })
   await p.get() // 首次：真数据 v1
-  await sleep(40) // 过期（interval 10ms）
-  const started = Date.now()
-  const s = await p.get() // 第二次：collect 挂起，应 ≤cap 回旧快照
-  const elapsed = Date.now() - started
-  assert.equal(s.data.v, 1, '慢采集下应返回旧快照而非阻塞')
-  assert.ok(elapsed < 300, `应受 cap 限制而非等挂起 collect（elapsed=${elapsed}ms）`)
+  context.mock.timers.tick(11)
+  let settled = false
+  const pending = p.get().then(snapshot => { settled = true; return snapshot })
+  context.mock.timers.tick(79)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, false)
+  context.mock.timers.tick(1)
+  assert.equal((await pending).data.v, 1, '慢采集下应返回旧快照而非阻塞')
+  gate.resolve({ v: 2 })
+  await p.refresh()
+  assert.equal(p.snapshot().data.v, 2)
   assert.equal(calls, 2, '后台刷新已触发')
 })
 
@@ -119,13 +125,18 @@ test('失败: collect reject → snapshot.error + stats.fail/consecutiveFails �
   assert.equal(st.refreshCount, 4)
 })
 
-test('timeoutMs 兜底: collect 永不返回 → 记「采集超时」error', async () => {
+test('timeoutMs 兜底: collect 永不返回 → 记「采集超时」error', async context => {
+  context.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 })
   const p = makePoller({ id: 't', intervalMs: 60000, timeoutMs: 50, collect: async () => new Promise(() => {}) })
-  const started = Date.now()
-  await p.refresh()
+  const pending = p.refresh()
+  context.mock.timers.tick(49)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(p.stats().failCount, 0)
+  context.mock.timers.tick(1)
+  await pending
   const s = p.snapshot()
   assert.ok(s.error.includes('采集超时 50ms'))
-  assert.ok(Date.now() - started >= 40)
+  assert.equal(p.stats().lastDurationMs, 50)
 })
 
 test('活动门控: 惰性首刷 + idle 跳过周期刷新，touchActivity 后恢复', async () => {
