@@ -46,6 +46,13 @@ DSH_HOST_MODULES="$PWD" npm test
 左边；换成 grid 后阅读顺序是左上→右上→下一行。代价是行高按该行最高卡对齐，所以长卡必须折叠，
 否则一屏被 651/740px 的高卡撑出大片空白。
 
+## 图表口径（2026-12-29）
+
+- 机队 24h 趋势的 CPU / 内存 / 磁盘共用固定 **0–100%** 纵轴（`Sparkline` 的 `domain`），图例用实线 / 虚线 / 点线补充颜色；只影响 `fleetTrend`，延迟和负载等其他 sparkline 继续自动量纲。
+- 所有 sparkline 的 `null` 都保留原始时间槽并断段，不压缩横轴；孤立点单独画点，末桶缺测时图例标「末点 —」。
+- 系列身份色只在 `DashboardView.module.css` 的 `--dash-series-1..3` 映射宿主的 `--dsw-alias-chart-messages / tools / system`，不借用 `state-*` 状态色。由于 `chart-system` 对比度偏低，线型是必需的冗余编码。
+- 纯几何在 `lib/sparkline.mjs`，回归在 `test/sparkline.test.mjs`。
+
 ## API
 
 ```

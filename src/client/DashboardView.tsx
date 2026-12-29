@@ -18,6 +18,7 @@ import { snapshotBanner } from '../../lib/banner.mjs'
 // 在 JSX 里手写一张 map 就只能靠肉眼维护。
 import { groupWidgets } from '../../lib/groups.mjs'
 import { buildSnapshotStrip } from '../../lib/summary.mjs'
+import { buildSparkline } from '../../lib/sparkline.mjs'
 import { readSnapshot } from '../../lib/read-snapshot.mjs'
 import { createSnapshotReader } from '../../lib/snapshot-reader.mjs'
 import { rebaseRemovals, rebaseTargets, summarizeTargetConflict, summarizeWidgetConflict, validTarget } from '../../lib/rebase-draft.mjs'
@@ -649,55 +650,69 @@ function NodeMatrix({ data, t }: { data: unknown; t: (k: string) => string }) {
   )
 }
 
-function Sparkline({ series }: { series: { name: string; color: string; unit?: 'ms' | 'raw' | 'pct'; values: (number | null)[] }[] }) {
+interface SparklineSeries {
+  name: string
+  color: string
+  dash?: string
+  unit?: 'ms' | 'raw' | 'pct'
+  values: (number | null)[]
+}
+
+const SERIES_COLORS = ['var(--dash-series-1)', 'var(--dash-series-2)', 'var(--dash-series-3)']
+const SERIES_DASHES = ['', '5 3', '2 3', '8 3 2 3']
+const seriesStyle = (i: number) => ({
+  color: SERIES_COLORS[i % SERIES_COLORS.length],
+  dash: SERIES_DASHES[i % SERIES_DASHES.length],
+})
+
+function Sparkline({ series, label, domain }: {
+  series: SparklineSeries[]
+  label?: string
+  domain?: { min: number; max: number }
+}) {
   const W = 300
   const H = 56
   const P = 3
   const fmt = (v: number, unit?: 'ms' | 'raw' | 'pct') => (unit === 'ms' ? fmtDur(v) : unit === 'pct' ? `${v.toFixed(0)}%` : v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(1))
-  const paths = series.map((s) => {
-    const vals = s.values
-    const nums = vals.filter((v): v is number => v != null)
-    if (!nums.length) return null
-    const max = Math.max(...nums, 1e-6)
-    const min = Math.min(...nums, 0)
-    const range = max - min || 1
-    // 按原始索引定位 x（含 null 断档占位）；null 断开曲线 → 分段渲染，段间不直连
-    const segments: string[] = []
-    let cur: string[] = []
-    vals.forEach((v, i) => {
-      if (v == null) {
-        if (cur.length) { segments.push(cur.join(' ')); cur = [] }
-        return
-      }
-      const x = P + (i / Math.max(vals.length - 1, 1)) * (W - P * 2)
-      const y = H - P - ((v - min) / range) * (H - P * 2)
-      cur.push(`${x.toFixed(1)},${y.toFixed(1)}`)
-    })
-    if (cur.length) segments.push(cur.join(' '))
-    return {
-      name: s.name,
-      color: s.color,
-      unit: s.unit,
-      last: nums[nums.length - 1],
-      segments,
-    }
-  })
+  const drawn = series
+    .map((s) => ({ ...s, shape: buildSparkline(s.values, { width: W, height: H, pad: P, domain }) }))
+    .filter((s) => s.shape.lastValue != null)
+  if (!drawn.length) return <p className={css.muted}>—</p>
+  const ariaLabel = label ?? `${series.map((s) => s.name).join('、')} 趋势`
   return (
     <div>
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} role="img" aria-label="sparkline">
-        {paths.filter((p): p is NonNullable<typeof p> => p !== null).map((p, i) => (
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} role="img" aria-label={ariaLabel}>
+        {drawn.map((p, i) => (
           <g key={i}>
-            {p.segments.map((pts, j) => (
-              <polyline key={j} points={pts} fill="none" stroke={p.color} strokeWidth="1.6" strokeLinejoin="round" />
+            {p.shape.segments.map((points, j) => (
+              points.length === 1 ? (
+                <circle key={`dot-${j}`} cx={points[0].x} cy={points[0].y} r="1.8" fill={p.color} />
+              ) : (
+                <polyline
+                  key={`line-${j}`}
+                  points={points.map((point) => `${point.x},${point.y}`).join(' ')}
+                  fill="none"
+                  stroke={p.color}
+                  strokeWidth="1.6"
+                  strokeLinejoin="round"
+                  strokeDasharray={p.dash || undefined}
+                />
+              )
             ))}
+            {p.shape.lastPoint ? (
+              <circle cx={p.shape.lastPoint.x} cy={p.shape.lastPoint.y} r="2" fill={p.color} />
+            ) : null}
           </g>
         ))}
       </svg>
       <div className={css.legend}>
-        {paths.filter((p): p is NonNullable<typeof p> => p !== null).map((p, i) => (
+        {drawn.map((p, i) => (
           <span key={i} className={css.legendItem}>
-            <span className={css.legendDot} style={{ background: p.color }} />
-            {p.name} {p.last != null ? fmt(p.last, p.unit) : '—'}
+            <svg className={css.legendSwatch} viewBox="0 0 14 4" aria-hidden="true" focusable="false">
+              <line x1="0" y1="2" x2="14" y2="2" stroke={p.color} strokeWidth="1.6" strokeDasharray={p.dash || undefined} />
+            </svg>
+            {p.name} {p.shape.lastValue != null ? fmt(p.shape.lastValue, p.unit) : '—'}
+            {p.shape.lastMissing ? ' · 末点 —' : ''}
           </span>
         ))}
       </div>
@@ -1022,32 +1037,26 @@ function TrendChart({ data, t }: { data: unknown; t: (k: string) => string }) {
     return <p className={css.muted}>—</p>
   }
   const d = data as { series?: { provider?: string; model?: string; points?: { day?: string; avgDurationMs?: number | null }[] }[]; points?: ({ ts?: string; load1?: number | null; memUsedPct?: number | null } | null)[]; sampleMs?: number; windowStart?: string | null; windowEnd?: string | null }
-  const COLORS = [
-    'color-mix(in srgb, var(--dsw-alias-brand-primary) 80%, transparent)',
-    'color-mix(in srgb, var(--dsw-alias-state-warn-primary) 80%, transparent)',
-    'color-mix(in srgb, var(--dsw-alias-state-success-primary) 80%, transparent)',
-    'color-mix(in srgb, var(--dsw-alias-state-error-primary) 70%, transparent)',
-  ]
   if (d.series) {
     const series = d.series
       .filter((s) => (s.points ?? []).length > 1)
       .slice(0, 4)
       .map((s, i) => ({
         name: `${s.model ?? s.provider ?? '?'}`,
-        color: COLORS[i % COLORS.length],
+        ...seriesStyle(i),
         unit: 'ms' as const, // los trends avgDurationMs 单位 ms
         values: (s.points ?? []).map((p) => p.avgDurationMs ?? null),
       }))
     if (!series.length) return <p className={css.muted}>无趋势数据</p>
-    return <Sparkline series={series} />
+    return <Sparkline series={series} label={`${series.map((s) => s.name).join('、')} 延迟趋势`} />
   }
   if (d.points) {
     const pts = d.points
     const real = pts.filter((p): p is NonNullable<typeof p> => p != null)
     if (real.length < 2) return <p className={css.muted}>等待采样…</p>
     const series = [
-      { name: 'load1', unit: 'raw' as const, color: COLORS[0], values: pts.map((p) => (p == null ? null : p.load1 ?? null)) },
-      { name: 'mem%', unit: 'raw' as const, color: COLORS[1], values: pts.map((p) => (p == null ? null : p.memUsedPct ?? null)) },
+      { name: 'load1', unit: 'raw' as const, ...seriesStyle(0), values: pts.map((p) => (p == null ? null : p.load1 ?? null)) },
+      { name: 'mem%', unit: 'raw' as const, ...seriesStyle(1), values: pts.map((p) => (p == null ? null : p.memUsedPct ?? null)) },
     ]
     // 断档数 = null 占位计数；窗口 = windowStart~windowEnd（idle 停采期间曲线断开，不再直连跳变）
     const gaps = pts.filter((p) => p == null).length
@@ -1056,7 +1065,7 @@ function TrendChart({ data, t }: { data: unknown; t: (k: string) => string }) {
       : null
     return (
       <div>
-        <Sparkline series={series} />
+        <Sparkline series={series} label="load1、mem% 趋势" />
         <p className={css.muted}>
           {winMin != null ? `${t('chart.window')} ${winMin}min · ` : ''}{t('chart.points')} {real.length}
           {gaps > 0 ? ` · ${t('chart.gap')} ${gaps}` : ''}
@@ -1233,7 +1242,6 @@ function FleetTrendCard({ data }: { data: unknown }) {
   const d = data as { hosts?: FleetTrendHost[]; bucketMs?: number } | null
   const hosts = d?.hosts ?? []
   if (!hosts.length) return <p className={css.muted}>—</p>
-  const colors = ['var(--dsw-alias-brand-primary)', 'var(--dsw-alias-state-warn-primary)', 'var(--dsw-alias-state-success-primary)']
   return (
     <div>
       {hosts.map((h) => {
@@ -1241,16 +1249,20 @@ function FleetTrendCard({ data }: { data: unknown }) {
         const real = pts.filter(Boolean).length
         if (real === 0) return <p key={h.hostKey ?? h.host} className={css.muted}>{h.host ?? h.hostKey} · 24h 无样本</p>
         const series = [
-          { name: 'CPU', color: colors[0], unit: 'pct' as const, values: pts.map((p) => p?.cpu ?? null) },
-          { name: '内存', color: colors[1], unit: 'pct' as const, values: pts.map((p) => p?.mem ?? null) },
-          { name: '磁盘', color: colors[2], unit: 'pct' as const, values: pts.map((p) => p?.disk ?? null) },
+          { name: 'CPU', ...seriesStyle(0), unit: 'pct' as const, values: pts.map((p) => p?.cpu ?? null) },
+          { name: '内存', ...seriesStyle(1), unit: 'pct' as const, values: pts.map((p) => p?.mem ?? null) },
+          { name: '磁盘', ...seriesStyle(2), unit: 'pct' as const, values: pts.map((p) => p?.disk ?? null) },
         ]
         return (
           <div key={h.hostKey ?? h.host}>
             <p className={css.groupHint}>
-              {h.host ?? h.hostKey} · {h.samples ?? 0} 样本{(h.gaps ?? 0) > 0 ? ` · 断档 ${h.gaps}` : ''}
+              {h.host ?? h.hostKey} · {h.samples ?? 0} 样本{(h.gaps ?? 0) > 0 ? ` · 断档 ${h.gaps}` : ''} · 同轴 0–100%
             </p>
-            <Sparkline series={series} />
+            <Sparkline
+              series={series}
+              domain={{ min: 0, max: 100 }}
+              label={`${h.host ?? h.hostKey ?? '主机'} 24 小时 CPU、内存、磁盘（同一 0–100% 纵轴）`}
+            />
           </div>
         )
       })}
